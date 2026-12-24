@@ -58,13 +58,3 @@ test "the browser ignores news from a folder it left" {
     assert b.rows.is_empty()
     assert b.working
 }
-
-test "the browser draws its rows" {
-    let b = sample()
-    let app = tui.TestApp.new<News>(70, 10)
-    app.draw { mut v => draw_browser(b, mut v) }
-    assert app.contains("/x")
-    assert app.contains("small")
-    assert app.contains("big/")
-    assert app.contains("q quit")
-}

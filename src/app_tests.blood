@@ -1,0 +1,159 @@
+namespace nectr
+
+fn press(mut a: App, code: u32) -> Next { a.key(terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+fn plan_with(id: str, bytes: u64) -> PlacePlan {
+    let place = place_named(known_places(), id) ?? known_places()[0].clone()
+    let items: Vec<Item> = if bytes == 0 { [] } else { [Item { path: "/h/${place.path}/one", bytes }].to_vec() }
+    PlacePlan { place, items }
+}
+
+fn full_app() -> App {
+    let a = App.new("/h")
+    let _ = a.hear(News.Vitals { status: Status { chip: "Test", cores: 8, load: 4.0, memory_total: 100, memory_used: 40, disk_total: 1000, disk_free: 250, battery: "80%, charging", top: [Process { name: "busy", cpu_percent: 12.5, memory: 10 }] } })
+    let _ = a.hear(News.Cleanable { plans: [plan_with("apps", 3000), plan_with("logs", 500), plan_with("npm", 0)] })
+    let _ = a.hear(News.LeftBehind { found: [Leftover { bundle: "org.gone.app", items: [Item { path: "/h/Library/Caches/org.gone.app", bytes: 9 }], newest: 0 }], now: 0 })
+    let _ = a.hear(News.Installed { apps: [AppRow { name: "Big", path: "/Applications/Big.app", bytes: 900 }, AppRow { name: "Small", path: "/Applications/Small.app", bytes: 9 }] })
+    a
+}
+
+fn asks_to_do(n: Next) -> bool { match n { .Ask { wanted } => wanted is .Do { .. }, _ => false } }
+
+test "only safe places start ticked, and leftovers never do" {
+    let a = full_app()
+    assert a.places == ["apps"]
+    assert a.to_clean().1 == 3000
+    assert a.bundles.is_empty()
+}
+
+test "nothing moves without y" {
+    let a = full_app()
+    let _ = press(mut a, '2')
+    assert !asks_to_do(press(mut a, terminal.KEY_ENTER))
+    assert a.dialog is .Some(_)
+    // A second Enter, Space or q must not agree, and q must not quit from here.
+    for key in [terminal.KEY_ENTER, 32u32, terminal.KEY_DOWN, 50u32] {
+        assert !asks_to_do(press(mut a, key))
+        assert a.dialog is .Some(_)
+    }
+    assert !(press(mut a, 'q') is .Quit)
+    assert a.dialog is .None
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asks_to_do(press(mut a, 'y'))
+    assert a.dialog is .None
+}
+
+test "nothing else starts, and the app stays open, while something moves" {
+    let a = full_app()
+    let _ = press(mut a, '2')
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, 'y')
+    for key in [terminal.KEY_ENTER, 117u32, 114u32, 113u32] { assert press(mut a, key) is .Nothing }
+    let _ = a.hear(News.Done { text: "Moved" })
+    assert a.plans is .None
+    assert press(mut a, 'q') is .Quit
+}
+
+test "ticks decide what the question covers" {
+    let a = full_app()
+    let _ = press(mut a, '2')
+    let _ = press(mut a, ' ')
+    assert a.places.is_empty()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.dialog is .None
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, ' ')
+    // An empty place can't be ticked.
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, ' ')
+    assert a.places == ["logs"]
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let .Some(d) = a.dialog else { assert false; return }
+    assert (match d.deed { .Clean { ids, shown } => ids == ["logs"] && shown == ["/h/Library/Logs/one"], _ => false })
+}
+
+test "clicks behind a question do nothing" {
+    let a = full_app()
+    let _ = press(mut a, '2')
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = a.hear(News.Open { tab: .Apps })
+    let _ = a.hear(News.Pick { row: 1 })
+    assert a.tab == Tab.Clean
+    assert a.at == 0
+}
+
+test "only what was shown and is still safe moves" {
+    let fresh: Vec<Item> = [Item { path: "/a", bytes: 1 }, Item { path: "/new", bytes: 2 }]
+    let agreed = still_agreed(fresh, ["/a", "/gone"])
+    assert agreed.len() == 1
+    assert agreed[0].path == "/a"
+}
+
+test "levels, pulses and vials fill in proportion" {
+    assert level(0, 10, 4) == "    "
+    assert level(5, 10, 4) == "██  "
+    assert level(10, 10, 4) == "████"
+    assert level(1, 1000000, 4) == "▏   "
+    assert level(5, 0, 4) == "    "
+    assert pulse([0, 50, 100, 900], 100, 6) == "▁▁▁▅██"
+    assert pulse([1, 2, 100], 100, 1) == "█"
+    assert vial_row(50, 100, 4, 1, 2) == "  "
+    assert vial_row(50, 100, 4, 2, 2) == "██"
+}
+
+test "text is cut and padded by cells, not bytes" {
+    assert cells("é", 3) == "é  "
+    assert cells("日本", 5) == "日本 "
+    assert cells("abcdefghij", 5).str_width() == 5
+    assert cells_right("é", 3) == "  é"
+}
+
+test "the cursor stays in view" {
+    assert window(0, 50, 10) == (0, 10)
+    assert window(9, 50, 10) == (0, 10)
+    assert window(30, 50, 10) == (21, 31)
+    assert window(3, 4, 10) == (0, 4)
+    assert window(3, 4, 0) == (0, 0)
+}
+
+test "every tab draws at every size" {
+    let sizes: Vec<(u16, u16)> = [(100, 30), (80, 24), (50, 12), (20, 5), (8, 3)]
+    for (w, h) in sizes {
+        for tab in TABS {
+            let a = full_app()
+            let _ = a.open(tab)
+            let screen = tui.TestApp.new<News>(w, h)
+            screen.draw { mut v => draw_app(a, mut v) }
+            let empty = App.new("/h")
+            let _ = empty.open(tab)
+            screen.draw { mut v => draw_app(empty, mut v) }
+        }
+        let asking = full_app()
+        let _ = asking.open(.Clean)
+        let _ = press(mut asking, terminal.KEY_ENTER)
+        let screen = tui.TestApp.new<News>(w, h)
+        screen.draw { mut v => draw_app(asking, mut v) }
+    }
+}
+
+test "the screens say what they should" {
+    let a = full_app()
+    let screen = tui.TestApp.new<News>(100, 30)
+    screen.draw { mut v => draw_app(a, mut v) }
+    for text in ["nectr", "Disk 75%", "3.0 kB ready to clean", "Load 4.0 on 8 cores", "q quit"] { assert screen.contains(text) }
+    let _ = a.open(.Clean)
+    screen.draw { mut v => draw_app(a, mut v) }
+    for text in ["[x]", "[ ]", "App caches", "In App caches"] { assert screen.contains(text) }
+    let _ = press(mut a, terminal.KEY_ENTER)
+    screen.draw { mut v => draw_app(a, mut v) }
+    for text in ["Clean 3.0 kB?", "y Move to Trash", "n Cancel"] { assert screen.contains(text) }
+}
+
+test "keys do nothing to a list that isn't there yet" {
+    let a = App.new("/h")
+    for tab in [Tab.Clean, Tab.Apps, Tab.Leftovers] {
+        let _ = a.open(tab)
+        for key in [terminal.KEY_ENTER, 32u32, terminal.KEY_DOWN, 114u32] { assert press(mut a, key) is .Nothing }
+        assert a.notice.is_empty()
+    }
+}

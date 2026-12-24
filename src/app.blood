@@ -1,0 +1,391 @@
+/// The full-screen app: what it knows, and what each key does.
+namespace nectr
+
+@derive(Copy, Eq)
+pub enum Tab { Home, Clean, Files, Apps, Leftovers }
+
+pub const TABS: [Tab; 5] = [Tab.Home, Tab.Clean, Tab.Files, Tab.Apps, Tab.Leftovers]
+
+pub fn Tab.name(t: Tab) -> str {
+    match t { .Home => "Home", .Clean => "Clean", .Files => "Files", .Apps => "Apps", .Leftovers => "Leftovers" }
+}
+
+/// A question waiting for an answer.
+pub struct Dialog { pub title: str, pub lines: Vec<str>, pub agree: str, pub deed: Deed }
+
+pub struct App {
+    pub tab: Tab = .Home
+    /// The row under the cursor in the current list.
+    pub at: u64 = 0
+    pub status: Option<Status> = .None
+    /// Recent load in hundredths of a core.
+    pub loads: Vec<u64> = []
+    pub plans: Option<Vec<PlacePlan>> = .None
+    /// IDs of the places that are ticked.
+    pub places: Vec<str> = []
+    pub left: Option<Vec<Leftover>> = .None
+    pub left_now: i64 = 0
+    /// Bundle IDs that are ticked. Nothing is ticked until the user does it.
+    pub bundles: Vec<str> = []
+    pub apps: Option<Vec<AppRow>> = .None
+    pub files: Browser
+    pub start: str
+    pub files_opened: bool = false
+    pub dialog: Option<Dialog> = .None
+    /// What is being done right now; no other change can start meanwhile.
+    pub working: str = ""
+    pub notice: str = ""
+    pub bad: bool = false
+}
+
+/// What a key asks the rest of the program to do.
+pub enum Next { Nothing, Redraw, Quit, Ask { wanted: Ask }, Visit }
+
+pub fn App.new(start: str) -> App { App { files: Browser { path: start.clone() }, start: start.clone() } }
+
+pub fn App.rows(a: App) -> u64 {
+    match a.tab {
+        .Home => 0,
+        .Clean => match a.plans { .Some(p) => p.len(), .None => 0 },
+        .Files => a.files.rows.len(),
+        .Apps => match a.apps { .Some(x) => x.len(), .None => 0 },
+        .Leftovers => match a.left { .Some(x) => x.len(), .None => 0 },
+    }
+}
+
+fn toggle(mut list: Vec<str>, id: str) {
+    if list.contains(id) { list.retain({ x => x != id }) } else { list.push(id.clone()) }
+}
+
+/// Everything ticked on the Clean tab, and its size.
+pub fn App.to_clean(a: App) -> (Vec<str>, u64) {
+    let paths: Vec<str> = []
+    let bytes: u64 = 0
+    if a.plans is .Some(plans) {
+        for p in plans {
+            if !a.places.contains(p.place.id) { continue }
+            for i in p.items {
+                paths.push(i.path.clone())
+                bytes = bytes + i.bytes
+            }
+        }
+    }
+    (paths, bytes)
+}
+
+pub fn App.to_leave(a: App) -> (Vec<str>, u64) {
+    let paths: Vec<str> = []
+    let bytes: u64 = 0
+    if a.left is .Some(found) {
+        for l in found {
+            if !a.bundles.contains(l.bundle) { continue }
+            for i in l.items {
+                paths.push(i.path.clone())
+                bytes = bytes + i.bytes
+            }
+        }
+    }
+    (paths, bytes)
+}
+
+fn App.tell(mut a: App, text: str, bad: bool) {
+    a.notice = text.clone()
+    a.bad = bad
+}
+
+/// Goes to a tab, and asks for its contents the first time.
+pub fn App.open(mut a: App, tab: Tab) -> Next {
+    if tab == a.tab { return .Nothing }
+    a.tab = tab
+    a.at = 0
+    a.notice = ""
+    match tab {
+        .Home => .Redraw,
+        .Clean => if a.plans is .None { .Ask { wanted: .Clean } } else { .Redraw },
+        .Apps => if a.apps is .None { .Ask { wanted: .Apps } } else { .Redraw },
+        .Leftovers => if a.left is .None { .Ask { wanted: .Leftovers } } else { .Redraw },
+        .Files => {
+            if a.files_opened { return .Redraw }
+            a.files_opened = true
+            .Visit
+        }
+    }
+}
+
+pub fn App.hear(mut a: App, news: News) -> Next {
+    match news {
+        .Vitals { status } => {
+            a.loads.push((status.load * 100.0).to_u64())
+            if a.loads.len() > 240 { a.loads = a.loads.slice(120, a.loads.len()) }
+            a.status = .Some(status.clone())
+        }
+        .Cleanable { plans } => {
+            // Ticked by default only when it is safe by default.
+            if a.plans is .None { a.places = [p.place.id.clone() for p in plans if p.place.cleanup is .Standard && p.bytes() > 0] }
+            a.plans = .Some(plans.clone())
+        }
+        .LeftBehind { found, now } => {
+            a.bundles = []
+            a.left = .Some(found.clone())
+            a.left_now = now
+        }
+        .Installed { apps } => a.apps = .Some(apps.clone()),
+        .AppPlanned { plan } => {
+            a.working = ""
+            let total: u64 = 0
+            let lines: Vec<str> = []
+            for i in plan.items {
+                total = total + i.bytes
+                lines.push("${cells_right(human(i.bytes), 9)}  ${terminal_safe(i.path)}")
+            }
+            if !plan.maybe.is_empty() { lines.push("Left alone, matched only by name: ${terminal_safe(plan.maybe[0])}") }
+            a.dialog = .Some(Dialog { title: "Uninstall ${terminal_safe(plan.name)}, ${human(total)}?", lines, agree: "Move to Trash", deed: .Uninstall { plan: plan.clone() } })
+        }
+        .CanUndo { batch } => {
+            a.working = ""
+            let lines = ["From ${terminal_safe(batch.id)}: ${terminal_safe(batch.command)}, ${items_text(batch.moves.len())}", "Anything newer in the same place is kept."]
+            a.dialog = .Some(Dialog { title: "Put the last batch back?", lines: lines.to_vec(), agree: "Put back", deed: .Undo { id: batch.id.clone() } })
+        }
+        .Done { text } => {
+            a.working = ""
+            a.tell(text, false)
+            // Everything may have changed, so the lists are made again when next needed.
+            a.plans = .None
+            a.apps = .None
+            a.left = .None
+            a.at = 0
+            return .Ask { wanted: match a.tab { .Apps => Ask.Apps, .Leftovers => Ask.Leftovers, .Home | .Clean | .Files => Ask.Clean } }
+        }
+        .Trouble { text } => {
+            a.working = ""
+            a.tell(text, true)
+            // An empty list instead of one that seems to load forever.
+            if a.tab == Tab.Leftovers && a.left is .None { a.left = .Some([]) }
+            if a.tab == Tab.Clean && a.plans is .None { a.plans = .Some([]) }
+        }
+        .Open { tab } => return if a.dialog is .None { a.open(tab) } else { Next.Nothing },
+        .Pick { row } => {
+            if !(a.dialog is .None) || row >= a.rows() { return .Nothing }
+            if a.tab == Tab.Files { a.files.at = row } else { a.at = row }
+        }
+        .Listed { .. } | .Sized { .. } | .Finished { .. } | .Failed { .. } => a.files.hear(news),
+    }
+    .Redraw
+}
+
+fn App.move_cursor(mut a: App, down: bool, by: u64) -> Next {
+    let count = a.rows()
+    if count == 0 { return .Nothing }
+    let now = if a.tab == Tab.Files { a.files.at } else { a.at }
+    let then = if down { std.num.min(now + by, count - 1) } else { now - std.num.min(by, now) }
+    if a.tab == Tab.Files { a.files.at = then } else { a.at = then }
+    .Redraw
+}
+
+fn App.tick(mut a: App) -> Next {
+    match a.tab {
+        .Clean => if a.plans is .Some(plans) && a.at < plans.len() && plans[a.at].bytes() > 0 {
+            toggle(mut a.places, plans[a.at].place.id)
+            return .Redraw
+        },
+        .Leftovers => if a.left is .Some(found) && a.at < found.len() {
+            toggle(mut a.bundles, found[a.at].bundle)
+            return .Redraw
+        },
+        .Home | .Files | .Apps => {}
+    }
+    .Nothing
+}
+
+/// Enter: open a folder, or ask before moving anything.
+fn App.act(mut a: App) -> Next {
+    match a.tab {
+        .Home => a.open(.Clean),
+        .Files => {
+            let .Some(path) = a.files.selected_folder() else { return .Nothing }
+            a.files.go(path)
+            .Visit
+        }
+        .Apps => {
+            if !a.working.is_empty() { return .Nothing }
+            let .Some(apps) = a.apps else { return .Nothing }
+            if a.at >= apps.len() { return .Nothing }
+            let path = apps[a.at].path.clone()
+            a.working = "Looking for the files of ${terminal_safe(apps[a.at].name)}"
+            .Ask { wanted: .PlanApp { path } }
+        }
+        .Clean => {
+            if !a.working.is_empty() || a.plans is .None { return .Nothing }
+            let (shown, bytes) = a.to_clean()
+            if shown.is_empty() {
+                a.tell("Tick something with Space first", true)
+                return .Redraw
+            }
+            let lines: Vec<str> = ["${items_text(shown.len())} will move to the Trash. You can put them back with u.", "Anything opened since is skipped."]
+            a.dialog = .Some(Dialog { title: "Clean ${human(bytes)}?", lines, agree: "Move to Trash", deed: .Clean { ids: a.places.clone(), shown } })
+            .Redraw
+        }
+        .Leftovers => {
+            if !a.working.is_empty() || a.left is .None { return .Nothing }
+            let (shown, bytes) = a.to_leave()
+            if shown.is_empty() {
+                a.tell("Tick something with Space first", true)
+                return .Redraw
+            }
+            let lines: Vec<str> = ["This can include settings and documents the apps stored."]
+            for path in shown.view_of()[0..std.num.min(shown.len(), 6)] { lines.push(terminal_safe(path)) }
+            if shown.len() > 6 { lines.push("and ${shown.len() - 6} more") }
+            a.dialog = .Some(Dialog { title: "Move ${human(bytes)} of leftovers?", lines, agree: "Move to Trash", deed: .Leftovers { bundles: a.bundles.clone(), shown } })
+            .Redraw
+        }
+    }
+}
+
+fn App.back(mut a: App) -> Next {
+    if a.tab != Tab.Files || a.files.path == a.start { return .Nothing }
+    // Stay inside the folder the user asked for.
+    let up = std.path.parent(a.files.path) ?? a.start.clone()
+    a.files.go(up)
+    .Visit
+}
+
+fn App.refresh(mut a: App) -> Next {
+    a.notice = ""
+    match a.tab {
+        .Home | .Clean => {
+            // Already being made.
+            if a.plans is .None { return .Nothing }
+            a.plans = .None
+            .Ask { wanted: .Clean }
+        }
+        .Apps => {
+            if a.apps is .None { return .Nothing }
+            a.apps = .None
+            .Ask { wanted: .Apps }
+        }
+        .Leftovers => {
+            if a.left is .None { return .Nothing }
+            a.left = .None
+            .Ask { wanted: .Leftovers }
+        }
+        .Files => {
+            let here = a.files.path.clone()
+            a.files.go(here)
+            .Visit
+        }
+    }
+}
+
+fn is_key(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, 0), ev) }
+
+pub fn App.key(mut a: App, ev: terminal.Event) -> Next {
+    if a.dialog is .Some(d) {
+        // Only y agrees. Enter opened this question, so a second Enter must not answer it.
+        if is_key(ev, 'y') {
+            let deed = d.deed.clone()
+            a.working = if deed is .Undo { .. } { "Putting things back" } else { "Checking again, then moving to the Trash" }
+            a.dialog = .None
+            return .Ask { wanted: .Do { deed } }
+        }
+        if is_key(ev, 'n') || is_key(ev, 'q') || is_key(ev, terminal.KEY_ESCAPE) {
+            a.dialog = .None
+            return .Redraw
+        }
+        return .Nothing
+    }
+    if is_key(ev, 'q') {
+        // Leaving in the middle of a move would hide how it ended.
+        return if a.working.is_empty() { Next.Quit } else { Next.Nothing }
+    }
+    for i in 0..TABS.len() { if is_key(ev, '1' + i.to_u32()) { return a.open(TABS[i]) } }
+    let here: u64 = 0
+    for i in 0..TABS.len() { if TABS[i] == a.tab { here = i } }
+    if is_key(ev, terminal.KEY_TAB) { return a.open(TABS[(here + 1) % TABS.len()]) }
+    if is_key(ev, terminal.KEY_ESCAPE) { return a.open(.Home) }
+    if is_key(ev, terminal.KEY_DOWN) || is_key(ev, 'j') { return a.move_cursor(true, 1) }
+    if is_key(ev, terminal.KEY_UP) || is_key(ev, 'k') { return a.move_cursor(false, 1) }
+    if is_key(ev, terminal.KEY_PAGE_DOWN) { return a.move_cursor(true, 10) }
+    if is_key(ev, terminal.KEY_PAGE_UP) { return a.move_cursor(false, 10) }
+    if is_key(ev, ' ') { return a.tick() }
+    if is_key(ev, terminal.KEY_ENTER) { return a.act() }
+    if is_key(ev, terminal.KEY_RIGHT) && a.tab == Tab.Files { return a.act() }
+    if is_key(ev, terminal.KEY_LEFT) || is_key(ev, terminal.KEY_BACKSPACE) { return a.back() }
+    if is_key(ev, 'r') && a.working.is_empty() { return a.refresh() }
+    if is_key(ev, 'u') && a.working.is_empty() {
+        a.working = "Reading the history"
+        return .Ask { wanted: .LastBatch }
+    }
+    .Nothing
+}
+
+/// Opens the full-screen app on `tab`, with the Files tab at `start`.
+pub fn open_app(home: str, tab: Tab, start: str) -> u8 needs { Look, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    let config = tui.RunConfig { title: "nectr" }
+    let rt = tui.Runtime.new<News>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let news = std.sync.Channel.new<News>(0)
+    defer std.sync.Channel.release(news)
+    let visits = std.sync.Channel.new<Visit>(0)
+    defer std.sync.Channel.release(visits)
+    let asks = std.sync.Channel.new<Ask>(0)
+    defer std.sync.Channel.release(asks)
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let stop = std.sync.Atomic.new(false)
+    let state = App.new(start)
+    let commands = std.sys.Env.var("PATH") ?? ""
+    let waker = wake.waker()
+    let status: i32 = 0
+    scope {
+        let folders = fork { folder_worker(visits, news, turn, waker) }
+        // Two of them, so that one slow list doesn't hold up another tab.
+        let jobs = fork { job_worker(home, commands, asks, news, waker) }
+        let more_jobs = fork { job_worker(home, commands, asks, news, waker) }
+        let vitals = fork { vitals_worker(stop, news, waker) }
+        let _ = follow(state.open(tab), state, asks, visits, turn)
+        if tab == Tab.Home { let _ = asks.send(Ask.Clean) }
+        status = tui.run(
+            mut rt, mut state, config, wake, news,
+            { mut a, mut v => draw_app(a, mut v) },
+            { mut a, move msg =>
+                let next = a.hear(msg)
+                follow(next, a, asks, visits, turn)
+            },
+            { mut a, ev, _ =>
+                let next = a.key(ev)
+                follow(next, a, asks, visits, turn)
+            },
+        )
+        // The terminal is back to normal here. Without a move going on there is nothing to finish,
+        // so quitting never waits for a list. A move always gets to its end, even after Ctrl-C.
+        if state.working.is_empty() { std.sys.Process.exit(if status == 0 { 0 } else { 1 }) }
+        // Stops the measuring that is still going on, then lets the workers finish.
+        turn.store(18446744073709551615, .Release)
+        stop.store(true, .Release)
+        std.sync.Channel.close(visits)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(news)
+        std.tasks.Task.join_ok(move folders)
+        std.tasks.Task.join_ok(move jobs)
+        std.tasks.Task.join_ok(move more_jobs)
+        std.tasks.Task.join_ok(move vitals)
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+fn follow(next: Next, a: App, asks: std.sync.Channel<Ask>, visits: std.sync.Channel<Visit>, turn: std.sync.Atomic<u64>) -> tui.Action {
+    match next {
+        .Nothing => .None,
+        .Redraw => .Redraw,
+        .Quit => .Quit,
+        .Ask { wanted } => {
+            let _ = asks.send(wanted.clone())
+            .Redraw
+        }
+        .Visit => {
+            turn.store(a.files.turn, .Release)
+            let _ = visits.send(Visit { turn: a.files.turn, path: a.files.path.clone() })
+            .Redraw
+        }
+    }
+}
