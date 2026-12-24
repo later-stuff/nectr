@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  versions:
+    name: Versions and changesets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node scripts/sync-version.mjs --check
+      # The release pull request removes changesets, so it can't have one of its own.
+      - name: Require a changeset when the program changes
+        if: github.event_name == 'pull_request' && github.head_ref != 'changeset-release/main'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          program=$(git diff --name-only "$BASE...HEAD" -- src package.blood package.lock)
+          changesets=$(git diff --name-only --diff-filter=A "$BASE...HEAD" -- '.changeset/*.md')
+          if [ -n "$program" ] && [ -z "$changesets" ]; then
+            echo "::error::This changes the program but has no changeset. Run 'pnpm changeset', or 'pnpm changeset --empty' if nothing should be released."
+            exit 1
+          fi
+
+  mac:
+    name: Test and build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Cache the Blood compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood/toolchains
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.blood', 'scripts/install-blood.sh') }}
+      - run: sh scripts/install-blood.sh
+      - run: blood check
+      - run: blood test
+      - run: sh scripts/build.sh
+      - run: sh scripts/smoke.sh
+      - name: Pack
+        run: |
+          mkdir -p out
+          npm pack --pack-destination out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: out/*.tgz
+          if-no-files-found: error
+          retention-days: 7

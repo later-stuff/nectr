@@ -1,0 +1,81 @@
+namespace nectr
+
+/// Decimal units, matching Finder: 1 kB is 1000 bytes.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units: Vec<str> = ["kB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let scale: u64 = 1000
+    while unit + 1 < units.len() && bytes / scale >= 1000 {
+        scale = scale * 1000
+        unit = unit + 1
+    }
+    let whole = bytes / scale
+    let tenth = bytes % scale / (scale / 10)
+    "${whole}.${tenth} ${units[unit]}"
+}
+
+pub fn items_text(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+fn left(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(" ") }
+    out
+}
+
+fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..std.num.max(width, text.len()) { out.push(" ") }
+    out.push(text)
+    out
+}
+
+pub fn render(findings: Vec<Finding>) -> str {
+    let out = ""
+    let total: u64 = 0
+    let unreadable: u64 = 0
+    for f in findings {
+        let size = match f.outcome {
+            .Measured { usage } => {
+                total = total + usage.bytes
+                unreadable = unreadable + usage.unreadable
+                human(usage.bytes)
+            }
+            .Missing => continue,
+            .Link => "link",
+            .Unreadable => "no access",
+        }
+        out.push("${right(size, 10)}  ${left(f.place.id, 8)}${left(f.place.label, 18)}~/${left(f.place.path, 38)}${f.place.note}\n")
+    }
+    out.push("${right(human(total), 10)}  Total\n")
+    if unreadable > 0 { out.push("\n${items_text(unreadable)} could not be read, so the real total is higher.\n") }
+    out.push("\nNothing was changed. Sizes are file lengths; the space you get back can differ.\n")
+    out
+}
+
+/// File names can hold control characters that would drive the terminal; show those as `?`.
+pub fn terminal_safe(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let previous: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // 0x80-0x9F after 0xC2 are the two-byte control characters.
+        let hidden = b < 32 || b == 127 || (previous == 0xC2 && b < 0xA0)
+        out.push_byte(if hidden { if previous == 0xC2 && b >= 0x80 { 0xA0u8 } else { '?' } } else { b })
+        previous = b
+    }
+    out.to_str() ?? "?"
+}
+
+@derive(std.Json)
+pub struct PlaceReport { pub id: str, pub path: str, pub bytes: u64, pub files: u64, pub unreadable: u64 }
+
+pub fn scan_json(home: str, findings: Vec<Finding>) -> str {
+    let rows: Vec<PlaceReport> = []
+    for f in findings {
+        if f.outcome is .Measured { usage } {
+            rows.push(PlaceReport { id: f.place.id.clone(), path: std.path.join(home, f.place.path), bytes: usage.bytes, files: usage.files, unreadable: usage.unreadable })
+        }
+    }
+    "${std.json.encode_pretty(rows)}\n"
+}

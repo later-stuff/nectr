@@ -1,0 +1,70 @@
+namespace nectr
+
+test "reads df" {
+    let text = "Filesystem   1024-blocks      Used Available Capacity  iused      ifree %iused  Mounted on\n/dev/disk3s5   1000 700 200    83% 25 15    2%   /System/Volumes/Data\n"
+    assert read_df(text) == (1024000, 204800)
+    assert read_df("") == (0, 0)
+}
+
+test "reads vm_stat" {
+    let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:            9.\nPages wired down:      100.\nPages purgeable:       10.\nAnonymous pages:       200.\nPages occupied by compressor:   50.\n"
+    assert read_vm_stat(text, 2) == 680
+    assert read_vm_stat("", 2) == 0
+}
+
+test "reads the battery" {
+    let text = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=24182883)\t79%; charging; 1:53 remaining present: true\n"
+    assert read_battery(text) == "79%, charging"
+    assert read_battery("Now drawing from 'AC Power'\n") == ""
+}
+
+test "reads ps rows with spaces in names" {
+    let top = read_ps(" 43.5 2 node\n  1.0 3 My App (Beta) Helper\n", 5)
+    assert top.len() == 2
+    assert top[1].name == "My App (Beta) Helper"
+    assert top[1].memory == 3072
+    assert read_ps(" 1.0 2 a\n 1.0 2 b\n", 1).len() == 1
+}
+
+test "reads uptime" {
+    assert read_uptime("{ sec = 1000, usec = 938598 } Tue Dec 22 19:29:48 2026", 1060) == 60
+    assert read_uptime("", 5) == 0
+}
+
+fn sample() -> Browser {
+    let b = Browser { path: "/x" }
+    b.hear(News.Listed { turn: 0, rows: [
+        Row { name: "small", folder: false, bytes: .Some(5) },
+        Row { name: "big", folder: true },
+    ] })
+    b
+}
+
+test "the browser sorts as sizes arrive and keeps the cursor" {
+    let b = sample()
+    assert b.rows[0].name == "small"
+    b.at = 1
+    b.hear(News.Sized { turn: 0, names: ["big"], sizes: [100] })
+    assert b.rows[0].name == "big"
+    assert b.at == 0
+    assert b.selected_folder() is .Some(_)
+}
+
+test "the browser ignores news from a folder it left" {
+    let b = sample()
+    b.go("/x/big")
+    b.hear(News.Sized { turn: 0, names: ["big"], sizes: [100] })
+    b.hear(News.Finished { turn: 0 })
+    assert b.rows.is_empty()
+    assert b.working
+}
+
+test "the browser draws its rows" {
+    let b = sample()
+    let app = tui.TestApp.new<News>(70, 10)
+    app.draw { mut v => draw_browser(b, mut v) }
+    assert app.contains("/x")
+    assert app.contains("small")
+    assert app.contains("big/")
+    assert app.contains("q quit")
+}

@@ -1,0 +1,157 @@
+namespace nectr
+
+/// Files written within this long mean the item is probably in use.
+pub const BUSY_MINUTES: i64 = 60
+
+pub struct PlacePlan { pub place: Place, pub items: Vec<Item>, pub busy: u64 = 0, pub kept: u64 = 0, pub open: u64 = 0, pub blocked: bool = false, pub apps: Vec<str> = [] }
+
+pub fn PlacePlan.bytes(p: PlacePlan) -> u64 {
+    let sum: u64 = 0
+    for item in p.items { sum = sum + item.bytes }
+    sum
+}
+
+fn place_named(places: Vec<Place>, id: str) -> Option<Place> {
+    for p in places { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// The places to clean: the named ones, or every standard one when none is named.
+pub fn choose(places: Vec<Place>, ids: Vec<str>) -> Vec<Place> fails { UserError } {
+    if ids.is_empty() { return [p.clone() for p in places if p.cleanup is .Standard] }
+    let out: Vec<Place> = []
+    for id in ids {
+        let found = place_named(places, id)
+        let .Some(place) = found else { fail UserError { message: "unknown place '${terminal_safe(id)}'. Run 'nectr scan' to see the names." } }
+        if place.cleanup is .Never { fail UserError { message: "nectr doesn't clean '$id'; ${place.note}" } }
+        if place_named(out, id) is .None { out.push(place.clone()) }
+    }
+    out
+}
+
+/// The items in an ordinary place: everything directly inside it that `clean` may take.
+fn plain_items(root: str, keep: Vec<str>, mut plan: PlacePlan) -> Vec<str> needs { Look } {
+    let out: Vec<str> = []
+    let listing = try Look.entries(root)
+    let .Ok(entries) = move listing else {
+        plan.blocked = true
+        return out
+    }
+    for entry in entries {
+        // Apple's own caches are managed by macOS, and many can't be moved anyway.
+        if entry.name.starts_with("com.apple.") || entry.name == ".DS_Store" { continue }
+        if !(entry.kind is .Dir | .File) { continue }
+        let path = std.path.join(root, entry.name)
+        if is_kept(path, keep) { plan.kept = plan.kept + 1 } else { out.push(move path) }
+    }
+    out
+}
+
+/// Works out what `clean` would move, without changing anything. Every item in every place is
+/// measured in one pass. `running` holds the process numbers of everything running now.
+pub fn plan_places(home: str, places: Vec<Place>, keep: Vec<str>, now: i64, include_busy: bool, running: Set<str>) -> Vec<PlacePlan> needs { Look, std.tasks.Tasks } {
+    let plans: Vec<PlacePlan> = []
+    let paths: Vec<str> = []
+    // Which plan each path belongs to, and which group is held back together.
+    let owner: Vec<u64> = []
+    let group: Vec<u64> = []
+    let groups: u64 = 0
+    for place in places {
+        let root = std.path.join(home, place.path)
+        let plan = PlacePlan { place: place.clone(), items: [] }
+        let top = try Look.describe(root)
+        // A place that is itself a link leads somewhere the user didn't agree to.
+        if top is .Ok(info) && info.kind is .Dir {
+            if place.web {
+                for app in find_web_apps(root, running) {
+                    if app.caches.is_empty() { continue }
+                    if app.open {
+                        plan.open = plan.open + 1
+                        continue
+                    }
+                    plan.apps.push(app.root.clone())
+                    for path in app.caches {
+                        if is_kept(path, keep) {
+                            plan.kept = plan.kept + 1
+                        } else {
+                            paths.push(path.clone())
+                            owner.push(plans.len())
+                            group.push(groups)
+                        }
+                    }
+                    groups = groups + 1
+                }
+            } else {
+                for path in plain_items(root, keep, mut plan) {
+                    paths.push(path.clone())
+                    owner.push(plans.len())
+                    group.push(groups)
+                    if place.separate { groups = groups + 1 }
+                }
+                groups = groups + 1
+            }
+        }
+        plans.push(move plan)
+    }
+    let outcomes = measure_all(paths)
+    let busy_after = now - BUSY_MINUTES * 60 * 1000000000
+    let busy: Set<u64> = Set.new()
+    for i in 0..paths.len() {
+        let .Measured { usage } = outcomes[i] else { continue }
+        // Half a cache is worse than none, so one busy part holds back its whole group.
+        if usage.newest > busy_after && !include_busy && busy.insert(group[i]) { plans[owner[i]].busy = plans[owner[i]].busy + 1 }
+    }
+    for i in 0..paths.len() {
+        let .Measured { usage } = outcomes[i] else { continue }
+        if usage.bytes > 0 && !busy.contains(group[i]) { plans[owner[i]].items.push(Item { path: paths[i].clone(), bytes: usage.bytes }) }
+    }
+    for plan in mut plans { plan.items.sort_by({ (a: Item, b: Item) -> std.Ordering => b.bytes.cmp(a.bytes) }) }
+    plans
+}
+
+/// Drops the caches of every browser or app that has a file open. `files` is what `lsof -Fn` said,
+/// with paths under `real_home`. An empty answer proves nothing, so then all of them are dropped.
+pub fn hold_open(mut plans: Vec<PlacePlan>, files: str, home: str, real_home: str) {
+    let used: Set<str> = Set.new()
+    let prefix = "n$real_home/Library/Application Support/"
+    for line in files.lines() {
+        if !line.starts_with(prefix) { continue }
+        let parts = line[prefix.len()..line.len()].clone().split("/")
+        // Web apps sit one or two folders down.
+        let _ = used.insert(parts[0].clone())
+        if parts.len() > 1 { let _ = used.insert("${parts[0]}/${parts[1]}") }
+    }
+    for plan in mut plans {
+        if !plan.place.web { continue }
+        let support = std.path.join(home, plan.place.path)
+        for app in plan.apps.clone() {
+            if !files.is_empty() && !used.contains(std.path.relative(support, app)) { continue }
+            let before = plan.items.len()
+            plan.items.retain({ item => !within(item.path, app) })
+            if plan.items.len() < before { plan.open = plan.open + 1 }
+        }
+    }
+}
+
+pub fn render_plan(home: str, plans: Vec<PlacePlan>, all: bool) -> str {
+    let out = ""
+    let total: u64 = 0
+    for p in plans {
+        let bytes = p.bytes()
+        total = total + bytes
+        if bytes == 0 && p.busy == 0 && p.kept == 0 && p.open == 0 && !p.blocked { continue }
+        out.push("${right(human(bytes), 10)}  ${p.place.label}  (${p.place.note})\n")
+        let root = std.path.join(home, p.place.path)
+        let shown = if all { p.items.len() } else { std.num.min(p.items.len(), 5) }
+        for item in p.items.view_of()[0..shown] {
+            out.push("${right(human(item.bytes), 22)}  ${terminal_safe(std.path.relative(root, item.path))}\n")
+        }
+        if p.items.len() > shown { out.push("${right("", 22)}  and ${p.items.len() - shown} more (--all lists them)\n") }
+        if p.open > 0 { out.push("${right("", 22)}  ${p.open} skipped: the app is open\n") }
+        if p.busy > 0 { out.push("${right("", 22)}  ${p.busy} skipped: used in the last hour\n") }
+        if p.kept > 0 { out.push("${right("", 22)}  ${p.kept} skipped: on your keep list\n") }
+        if p.blocked { out.push("${right("", 22)}  macOS denied access to this folder\n") }
+    }
+    out.push("\n${right(human(total), 10)}  Total\n")
+    out
+}

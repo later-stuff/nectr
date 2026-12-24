@@ -1,0 +1,53 @@
+namespace nectr
+
+/// How long a saved measurement may be shown instead of measuring again.
+pub const RECENT_NS: i64 = 300000000000
+const MAX_SAVED: u64 = 20
+
+/// A finished measurement of one folder. Only ever used for showing sizes: `clean` and `uninstall`
+/// always measure for themselves.
+@derive(std.Json)
+pub struct Saved {
+    pub path: str
+    /// When it was measured, in nanoseconds since 1970.
+    pub at: i64
+    /// The folder's own change time then; a different one means items came or went.
+    pub changed: i64
+    pub rows: Vec<Row>
+}
+
+priv fn saved_file(home: str) -> str { std.path.join(state_dir(home), "recent.json") }
+
+/// Unreadable or damaged files count as empty: the only cost is measuring again.
+fn load_all(home: str) -> Vec<Saved> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(saved_file(home)) ?? "[]"
+    std.json.decode<Vec<Saved>>(text) ?? []
+}
+
+/// The rows measured for `path` and their age in seconds, when they are recent enough to show.
+pub fn recall(home: str, path: str, changed: i64, now: i64) -> Option<(Vec<Row>, i64)> needs { std.sys.Fs } {
+    for s in load_all(home) {
+        if s.path == path && s.changed == changed && now >= s.at && now - s.at < RECENT_NS {
+            return .Some((s.rows.clone(), (now - s.at) / 1000000000))
+        }
+    }
+    .None
+}
+
+/// Saves one measurement, dropping the old ones. Failing to save only costs speed next time.
+pub fn remember(home: str, path: str, changed: i64, now: i64, rows: Vec<Row>) needs { std.sys.Fs } {
+    let keep = [s.clone() for s in load_all(home) if s.path != path && now >= s.at && now - s.at < RECENT_NS]
+    if keep.len() >= MAX_SAVED { keep.clear() }
+    keep.push(Saved { path: path.clone(), at: now, changed, rows: rows.clone() })
+    let _: Option<()> = try {
+        std.sys.Fs.make_dir_all(state_dir(home))?
+        std.sys.write_text(saved_file(home), std.json.encode(keep))?
+    }
+}
+
+/// Forgets every measurement, for after something was moved.
+pub fn forget(home: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove(saved_file(home)) }
+
+pub fn age_text(seconds: i64) -> str {
+    if seconds < 60 { "Measured ${seconds}s ago; --fresh measures again\n" } else { "Measured ${seconds / 60}m ago; --fresh measures again\n" }
+}

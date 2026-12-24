@@ -1,0 +1,122 @@
+namespace nectr
+
+/// A file with more than one name. Only these need remembering to be counted once.
+@derive(Copy)
+pub struct LinkedFile { pub inode: u64, pub len: u64 }
+
+/// What one folder holds directly, already added up.
+pub struct Contents {
+    /// Names of the folders to go into next.
+    pub folders: Vec<str> = []
+    pub linked: Vec<LinkedFile> = []
+    /// Totals for every file not in `linked`.
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+    pub unreadable: u64 = 0
+    pub newest: i64 = 0
+}
+
+/// The only view of the disk the scanner gets: it can list and measure, and has no way to write,
+/// rename or remove. Code that `needs { Look }` alone cannot change a file.
+pub shareable service Look {
+    fn entries(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError }
+    /// Describes `path` itself, never the target of a symbolic link.
+    fn describe(path: str) -> std.sys.Stat fails { std.sys.IoError }
+    /// Where the symbolic link at `path` points.
+    fn target(path: str) -> str fails { std.sys.IoError }
+    /// Adds up the files directly in `dir`, leaving out links and anything not on volume `dev`.
+    /// `scratch` is working space a caller reuses between folders.
+    fn contents(dir: str, dev: u64, mut scratch: std.bytes.Bytes) -> Contents fails { std.sys.IoError }
+}
+
+/// Works on any file system by asking about each file in turn.
+pub layer Look.Disk: Look needs { std.sys.Fs } {
+    fn entries(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn describe(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.lstat(path)? }
+    fn target(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn contents(dir: str, dev: u64, mut _scratch: std.bytes.Bytes) -> Contents fails { std.sys.IoError } { ask_each(dir, dev)? }
+}
+
+/// Asks macOS for a whole folder at once, and falls back to one file at a time for any folder
+/// where that fails or leaves something out.
+pub layer Look.Mac: Look needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    fn entries(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn describe(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.lstat(path)? }
+    fn target(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn contents(dir: str, dev: u64, mut scratch: std.bytes.Bytes) -> Contents fails { std.sys.IoError } {
+        match ask_at_once(dir, dev, mut scratch) { .Some(all) => all, .None => ask_each(dir, dev)? }
+    }
+}
+
+fn ask_each(dir: str, dev: u64) -> Contents needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Contents {}
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind is .Symlink { continue }
+        let described = try std.sys.Fs.lstat(std.path.join(dir, entry.name))
+        let .Ok(info) = described else {
+            out.unreadable = out.unreadable + 1
+            continue
+        }
+        if info.dev != dev { continue }
+        match info.kind {
+            .Dir => out.folders.push(entry.name.clone()),
+            .File => {
+                // This way of asking doesn't say how many names a file has, so remember them all.
+                out.linked.push(LinkedFile { inode: info.inode, len: info.len })
+                out.newest = std.num.max(out.newest, info.modified.ns)
+            }
+            .Symlink | .Other => {}
+        }
+    }
+    out
+}
+
+const BULK_BYTES: u64 = 262144
+/// `DIR_MNTSTATUS_MNTPOINT`: another volume is mounted on this folder.
+const MOUNT_POINT: u32 = 1
+
+/// `None` when any part of the answer is missing or odd; the caller then asks the slow way.
+fn ask_at_once(dir: str, dev: u64, mut scratch: std.bytes.Bytes) -> Option<Contents> needs { std.os.Libc, walk.DarwinBulkSys } {
+    let opened = try std.os.DirFd.open_dir_nofollow(dir)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.os.DirFd.close_quiet(move fd)
+    let out = Contents {}
+    loop {
+        let read = try walk.bulk_read_dir_chunk(fd, .Metadata, mut scratch, BULK_BYTES)
+        let .Ok(count) = read else { return .None }
+        if count <= 0 { break }
+        let raw = scratch.view_of()
+        let at: u64 = 0
+        for _ in 0..count {
+            match walk.bulk_decode_rec(raw, at, dev) {
+                .DotSkip { rec_end } => at = rec_end,
+                .Malformed { .. } | .Truncated => return .None,
+                .Entry { rec_end, noff, raw_len, entry_err, ret_cmn, has_objtype, objtype, has_fileid, ret_file, dev: on, ino, nlink, mtime_ns, mnt_status, asize, .. } => {
+                    at = rec_end
+                    if entry_err != 0 || !has_objtype { return .None }
+                    match walk.darwin_objtype_kind(objtype) {
+                        .Dir => {
+                            if on != dev || (mnt_status & MOUNT_POINT) != 0 { continue }
+                            let name = try std.text.from_utf8_slice(raw[noff..noff + raw_len])
+                            match move name { .Ok(n) => out.folders.push(move n), .Err(_) => out.unreadable = out.unreadable + 1 }
+                        }
+                        .File => {
+                            let whole = (ret_file & walk.DARWIN_FILE_ATTRS_REQUIRED) == walk.DARWIN_FILE_ATTRS_REQUIRED
+                            if !whole || !has_fileid || (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) == 0 { return .None }
+                            if on != dev { continue }
+                            if nlink > 1 {
+                                out.linked.push(LinkedFile { inode: ino, len: asize })
+                            } else {
+                                out.bytes = out.bytes + asize
+                                out.files = out.files + 1
+                            }
+                            out.newest = std.num.max(out.newest, mtime_ns)
+                        }
+                        .Symlink | .Other => {}
+                    }
+                }
+            }
+        }
+    }
+    .Some(move out)
+}

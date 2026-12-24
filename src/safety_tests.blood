@@ -1,0 +1,245 @@
+namespace nectr
+
+const H: str = "/Users/me"
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn caches() -> Permit { .Inside { roots: ["$H/Library/Caches"] } }
+
+fn blocked(path: str, keep: Vec<str>) -> bool needs { std.sys.Fs } { refusal(H, path, caches(), keep) is .Some(_) }
+
+test "only items inside an allowed folder may move" {
+    provide { std.sys.MemFs } {
+        put("$H/Library/Caches/app/f", "x")?
+        put("$H/Library/CachesOther/f", "x")?
+        put("$H/Documents/thesis", "x")?
+        assert !blocked("$H/Library/Caches/app", [])
+        assert blocked("$H/Library/Caches", [])
+        assert blocked("$H/Library/CachesOther/f", [])
+        assert blocked("$H/Library/Caches/../../Documents", [])
+        assert blocked("$H/Library/Caches/app/", [])
+        assert blocked("$H/Documents/thesis", [])
+        assert blocked(H, [])
+        assert blocked("/", [])
+        assert blocked("", [])
+        assert blocked("Library/Caches/app", [])
+    }
+}
+
+test "links are never moved or followed" {
+    provide { std.sys.MemFs } {
+        put("$H/Library/Caches/app/f", "x")?
+        put("$H/Documents/thesis", "x")?
+        std.sys.Fs.symlink("$H/Documents", "$H/Library/Caches/link")?
+        assert blocked("$H/Library/Caches/link", [])
+        assert blocked("$H/Library/Caches/link/thesis", [])
+    }
+}
+
+test "the keep list protects parents and children" {
+    provide { std.sys.MemFs } {
+        put("$H/Library/Caches/app/deep/f", "x")?
+        assert blocked("$H/Library/Caches/app", ["$H/Library/Caches/app/deep"])
+        assert blocked("$H/Library/Caches/app/deep", ["$H/Library/Caches/app"])
+        assert !blocked("$H/Library/Caches/app", ["$H/Library/Caches/ap"])
+    }
+}
+
+test "the keep list survives a round trip and a damaged one stops" {
+    provide { std.sys.MemFs } {
+        assert read_keep(H)?.is_empty()
+        write_keep(H, ["$H/a b", "/c"])?
+        assert read_keep(H)? == ["$H/a b", "/c"]
+        std.sys.Fs.write("${state_dir(H)}/keep.txt", [255u8, 254u8])?
+        assert (try { read_keep(H)?.len() } catch { std.Malformed { .. } => 77, std.sys.IoError { .. } => 78 }) == 77
+    }
+}
+
+test "a move goes to the Trash and undo puts it back" {
+    provide { std.sys.MemFs } {
+        put("$H/.Trash/old", "old")?
+        put("$H/Library/Caches/app/f", "hello")?
+        put("$H/Library/Caches/two", "x")?
+        put("$H/Documents/thesis", "x")?
+        let items: Vec<Item> = [
+            Item { path: "$H/Library/Caches/app", bytes: 5 },
+            Item { path: "$H/Library/Caches/two", bytes: 1 },
+            Item { path: "$H/Documents/thesis", bytes: 1 },
+        ]
+        let done = move_to_trash(H, "1", "clean", items, caches(), [], false)?
+        assert done.count == 2
+        assert done.bytes == 6
+        assert done.problems.len() == 1
+        assert !there("$H/Library/Caches/app")
+        assert there("$H/.Trash/nectr 1/app/f")
+        assert there("$H/Documents/thesis")
+        assert history(H) == ["1"]
+
+        let back = undo(H, "1")?
+        assert back.count == 2
+        assert back.problems.is_empty()
+        assert std.sys.Fs.read_text("$H/Library/Caches/app/f")? == "hello"
+        assert there("$H/.Trash/old")
+        assert history(H).is_empty()
+    }
+}
+
+test "undo never overwrites something newer" {
+    provide { std.sys.MemFs } {
+        put("$H/.Trash/old", "old")?
+        put("$H/Library/Caches/app/f", "before")?
+        let _ = move_to_trash(H, "1", "clean", [Item { path: "$H/Library/Caches/app", bytes: 6 }], caches(), [], false)?
+        put("$H/Library/Caches/app/f", "after")?
+        let back = undo(H, "1")?
+        assert back.count == 0
+        assert back.problems.len() == 1
+        assert std.sys.Fs.read_text("$H/Library/Caches/app/f")? == "after"
+        assert there("$H/.Trash/nectr 1/app/f")
+        assert history(H) == ["1"]
+    }
+}
+
+test "two batches in the same second keep separate histories" {
+    provide { std.sys.MemFs } {
+        put("$H/.Trash/old", "old")?
+        put("$H/Library/Caches/a", "1")?
+        put("$H/Library/Caches/b", "2")?
+        let _ = move_to_trash(H, "1", "clean", [Item { path: "$H/Library/Caches/a", bytes: 1 }], caches(), [], false)?
+        let _ = move_to_trash(H, "1", "clean", [Item { path: "$H/Library/Caches/b", bytes: 1 }], caches(), [], false)?
+        assert history(H) == ["1 2", "1"]
+        assert undo(H, "1 2")?.count == 1
+        assert undo(H, "1")?.count == 1
+        assert there("$H/Library/Caches/a")
+        assert there("$H/Library/Caches/b")
+        assert !there("$H/.Trash/nectr 1")
+        assert !there("$H/.Trash/nectr 1 2")
+    }
+}
+
+test "undo ignores an edited history file" {
+    provide { std.sys.MemFs } {
+        put("$H/secret", "x")?
+        put("${state_dir(H)}/history/1.json", std.json.encode(Batch { id: "1", command: "clean", moves: [Move { origin: "/tmp/out", dest: "$H/secret", bytes: 1 }] }))?
+        let back = undo(H, "1")?
+        assert back.count == 0
+        assert there("$H/secret")
+        assert !there("/tmp/out")
+    }
+}
+
+test "items with the same name both survive" {
+    provide { std.sys.MemFs } {
+        put("$H/.Trash/old", "old")?
+        put("$H/a/x", "1")?
+        put("$H/b/x", "2")?
+        let permit = Permit.Inside { roots: ["$H/a", "$H/b"] }
+        let done = move_to_trash(H, "1", "clean", [Item { path: "$H/a/x", bytes: 1 }, Item { path: "$H/b/x", bytes: 1 }], permit, [], false)?
+        assert done.count == 2
+        assert std.sys.Fs.read_text("$H/.Trash/nectr 1/x")? == "1"
+        assert std.sys.Fs.read_text("$H/.Trash/nectr 1/x 2")? == "2"
+    }
+}
+
+const LONG_AGO: i64 = 0
+const HOUR: i64 = 3600000000000
+
+fn plan_one(keep: Vec<str>, now: i64, include_busy: bool) -> PlacePlan needs { Look, std.tasks.Tasks } {
+    plan_places(H, [place(true)], keep, now, include_busy, Set.new())[0].clone()
+}
+
+fn place(separate: bool) -> Place { Place { id: "p", label: "P", path: "c", note: "", separate } }
+
+test "a plan skips busy, kept, linked and Apple items" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        put("$H/c/one/f", "12345")?
+        put("$H/c/kept/f", "1")?
+        put("$H/c/com.apple.thing/f", "1")?
+        std.sys.Fs.symlink("$H/c/one", "$H/c/link")?
+        let written = std.sys.Fs.lstat("$H/c/one/f")?.modified.ns
+        let later = plan_one(["$H/c/kept"], written + 2 * HOUR, false)
+        assert later.items.len() == 1
+        assert later.items[0].path == "$H/c/one"
+        assert later.bytes() == 5
+        assert later.kept == 1
+        let soon = plan_one(["$H/c/kept"], written, false)
+        assert soon.items.is_empty()
+        assert soon.busy == 1
+        assert plan_one(["$H/c/kept"], written, true).items.len() == 1
+    }
+}
+
+test "a linked place is left alone" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        put("$H/Documents/thesis", "x")?
+        std.sys.Fs.symlink("$H/Documents", "$H/c")?
+        assert plan_one([], 9 * HOUR, true).items.is_empty()
+    }
+}
+
+test "choosing places" {
+    let all = known_places()
+    let standard = choose(all, [])?
+    for p in standard { assert p.cleanup == Cleanup.Standard }
+    assert choose(all, ["tools", "tools"])?.len() == 1
+    assert (try { choose(all, ["go"])?.len() } catch { UserError { .. } => 77 }) == 77
+    assert (try { choose(all, ["nope"])?.len() } catch { UserError { .. } => 77 }) == 77
+}
+
+test "bundle IDs that could escape are refused" {
+    assert valid_bundle("com.example.My-App_2")
+    for bad in ["", "plain", "..", "a..b", ".a.b", "a.b.", "a.b/c", "../x.y", "a.b c", "a.*"] { assert !valid_bundle(bad) }
+}
+
+test "an uninstall plan finds exact matches and only reports guesses" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        put("/Applications/Demo.app/Contents/Info.plist", "123")?
+        put("$H/Library/Preferences/org.demo.app.plist", "12")?
+        put("$H/Library/Preferences/org.demo.app2.plist", "12")?
+        put("$H/Library/Application Support/Demo/data", "1")?
+        assert find_app(H, "demo")? == "/Applications/Demo.app"
+        let plan = plan_uninstall(H, "/Applications/Demo.app", "org.demo.app")?
+        assert [i.path.clone() for i in plan.items] == ["/Applications/Demo.app", "$H/Library/Preferences/org.demo.app.plist"]
+        assert plan.maybe == ["$H/Library/Application Support/Demo"]
+        assert (try { plan_uninstall(H, "/Applications/Demo.app", "com.apple.demo")?.items.len() } catch { UserError { .. } => 77 }) == 77
+        assert (try { find_app(H, "../Demo") ? .len() } catch { UserError { .. } => 77 }) == 77
+    }
+}
+
+test "a running app is noticed" {
+    assert is_running("/Applications/Demo.app", "/sbin/launchd\n/Applications/Demo.app/Contents/MacOS/Demo\n")
+    assert !is_running("/Applications/Demo.app", "/Applications/Demo.app2/Contents/MacOS/Demo\n")
+}
+
+test "typed paths become full paths" {
+    assert full_path("~", H, "/x") == H
+    assert full_path("~/a/../b", H, "/x") == "$H/b"
+    assert full_path("a/", H, "/x") == "/x/a"
+    assert full_path("/a/b", H, "/x") == "/a/b"
+}
+
+test "control characters never reach the terminal" {
+    assert terminal_safe("a\u{1b}[2Jb\n") == "a?[2Jb?"
+    assert terminal_safe("café ü 日本") == "café ü 日本"
+}
+
+test "saved sizes expire, and change or damage drops them" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<Row> = [Row { name: "a", folder: true, bytes: .Some(5) }]
+        remember(H, "/x", 7, 1000, rows)
+        assert recall(H, "/x", 7, 1000 + 3000000000) is .Some(_)
+        assert (match recall(H, "/x", 7, 3000001000) { .Some((r, age)) => r == rows && age == 3, .None => false })
+        assert recall(H, "/x", 8, 1000) is .None
+        assert recall(H, "/y", 7, 1000) is .None
+        assert recall(H, "/x", 7, 1000 + RECENT_NS) is .None
+        assert recall(H, "/x", 7, 0) is .None
+        forget(H)
+        assert recall(H, "/x", 7, 1000) is .None
+        put("${state_dir(H)}/recent.json", "{ broken")?
+        assert recall(H, "/x", 7, 1000) is .None
+    }
+}

@@ -1,0 +1,81 @@
+namespace nectr
+
+pub struct UserError { pub message: str }
+
+pub struct AppPlan { pub name: str, pub app: str, pub bundle: str, pub items: Vec<Item>, pub maybe: Vec<str> }
+
+/// A bundle ID is used to build paths, so only plain dotted names are accepted.
+pub fn valid_bundle(id: str) -> bool {
+    if !id.contains(".") || id.contains("..") || id.starts_with(".") || id.ends_with(".") { return false }
+    for c in id.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Every place macOS keeps files under exactly this bundle ID.
+pub fn support_paths(home: str, bundle: str) -> Vec<str> {
+    let lib = std.path.join(home, "Library")
+    [
+        "$lib/Application Support/$bundle",
+        "$lib/Application Scripts/$bundle",
+        "$lib/Caches/$bundle",
+        "$lib/Containers/$bundle",
+        "$lib/HTTPStorages/$bundle",
+        "$lib/WebKit/$bundle",
+        "$lib/Logs/$bundle",
+        "$lib/LaunchAgents/${bundle}.plist",
+        "$lib/Preferences/${bundle}.plist",
+        "$lib/Saved Application State/${bundle}.savedState",
+    ]
+}
+
+/// Finds `NAME.app` in the two Applications folders, ignoring case.
+pub fn find_app(home: str, name: str) -> str needs { Look } fails { UserError } {
+    let wanted = std.text.lower(name)
+    if !wanted.ends_with(".app") { wanted.push(".app") }
+    if wanted.contains("/") { fail UserError { message: "give the app's name, not a path: nectr uninstall \"Some App\"" } }
+    for dir in ["/Applications", std.path.join(home, "Applications")] {
+        let entries = Look.entries(dir) ?? []
+        for e in entries {
+            if std.text.lower(e.name) != wanted { continue }
+            if e.kind is .Dir { return std.path.join(dir, e.name) }
+            fail UserError { message: "${terminal_safe(e.name)} is a link, not an app; remove it in Finder" }
+        }
+    }
+    fail UserError { message: "no app called '${terminal_safe(name)}' in Applications" }
+}
+
+/// Whether any running program lives inside `app`. `ps_output` has one executable path per line.
+pub fn is_running(app: str, ps_output: str) -> bool {
+    for line in ps_output.lines() { if line.trim().starts_with("$app/") { return true } }
+    false
+}
+
+fn size_of(path: str) -> Option<u64> needs { Look, std.tasks.Tasks } {
+    let info = try Look.describe(path)
+    let .Ok(st) = info else { return .None }
+    match st.kind {
+        .File => .Some(st.len),
+        .Dir => .Some(measure(path).bytes()),
+        .Symlink | .Other => .None,
+    }
+}
+
+pub fn plan_uninstall(home: str, app: str, bundle: str) -> AppPlan needs { Look, std.tasks.Tasks } fails { UserError } {
+    if !valid_bundle(bundle) { fail UserError { message: "this app has no usable bundle ID, so its files can't be matched safely" } }
+    if bundle.starts_with("com.apple.") { fail UserError { message: "nectr doesn't remove Apple apps" } }
+    let name = (std.path.file_name(app) ?? "").replace(".app", "")
+    let items: Vec<Item> = [Item { path: app.clone(), bytes: size_of(app) ?? 0 }]
+    for path in support_paths(home, bundle) {
+        if size_of(path) is .Some(bytes) { items.push(Item { path: path.clone(), bytes }) }
+    }
+    // Folders named after the app are only a guess: another app may share the name.
+    let maybe: Vec<str> = []
+    for dir in ["Application Support", "Caches", "Logs"] {
+        let path = "$home/Library/$dir/$name"
+        if size_of(path) is .Some(_) { maybe.push(path) }
+    }
+    AppPlan { name, app: app.clone(), bundle: bundle.clone(), items: move items, maybe: move maybe }
+}

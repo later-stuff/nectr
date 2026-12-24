@@ -1,0 +1,77 @@
+namespace nectr
+
+/// Chromium, and every app built on it, marks its data folder with this file.
+const MARKER: str = "Local State"
+
+/// Folders Chromium fills again by itself. Site data such as `Service Worker` or `IndexedDB` is
+/// left out on purpose: a site may keep things there that exist nowhere else.
+pub fn is_web_cache_name(name: str) -> bool {
+    let known: Vec<str> = [
+        "Cache", "Code Cache", "GPUCache", "GPUPersistentCache", "ShaderCache", "GrShaderCache",
+        "DawnWebGPUCache", "DawnGraphiteCache", "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache",
+    ]
+    known.contains(name)
+}
+
+/// The caches of one browser or app, which are cleaned together or not at all.
+pub struct WebApp { pub root: str, pub caches: Vec<str>, pub open: bool = false }
+
+fn has(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
+    for e in entries { if e.name == name { return true } }
+    false
+}
+
+fn add_caches(dir: str, entries: Vec<std.sys.DirEntry>, mut out: Vec<str>) {
+    for e in entries { if e.kind is .Dir && is_web_cache_name(e.name) { out.push(std.path.join(dir, e.name)) } }
+}
+
+/// Chromium's lock is a link to `computer-PID`. One left by a crash names a process that is gone.
+fn is_open(root: str, entries: Vec<std.sys.DirEntry>, running: Set<str>) -> bool needs { Look } {
+    if !has(entries, "SingletonLock") { return false }
+    let target = Look.target(std.path.join(root, "SingletonLock")) ?? ""
+    let parts = target.split("-")
+    if parts.len() < 2 { return true }
+    let pid = parts[parts.len() - 1]
+    if (std.num.parse_u64(pid) ?? 0) == 0 { return true }
+    running.is_empty() || running.contains(pid)
+}
+
+fn read_web_app(root: str, entries: Vec<std.sys.DirEntry>, running: Set<str>) -> WebApp needs { Look } {
+    let caches: Vec<str> = []
+    add_caches(root, entries, mut caches)
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let dir = std.path.join(root, e.name)
+        let inside = Look.entries(dir) ?? []
+        // A browser inside a browser is found on its own.
+        if has(inside, MARKER) { continue }
+        // A profile keeps its settings in a file called Preferences.
+        if has(inside, "Preferences") { add_caches(dir, inside, mut caches) }
+        if e.name == "Partitions" {
+            for part in inside {
+                if !(part.kind is .Dir) { continue }
+                let deep = std.path.join(dir, part.name)
+                add_caches(deep, Look.entries(deep) ?? [], mut caches)
+            }
+        }
+    }
+    WebApp { root: root.clone(), caches: move caches, open: is_open(root, entries, running) }
+}
+
+/// Finds every Chromium data folder up to two levels inside `support`.
+pub fn find_web_apps(support: str, running: Set<str>) -> Vec<WebApp> needs { Look } {
+    let out: Vec<WebApp> = []
+    for first in Look.entries(support) ?? [] {
+        if !(first.kind is .Dir) { continue }
+        let dir = std.path.join(support, first.name)
+        let entries = Look.entries(dir) ?? []
+        if has(entries, MARKER) { out.push(read_web_app(dir, entries, running)) }
+        for second in entries {
+            if !(second.kind is .Dir) { continue }
+            let deeper = std.path.join(dir, second.name)
+            let inside = Look.entries(deeper) ?? []
+            if has(inside, MARKER) { out.push(read_web_app(deeper, inside, running)) }
+        }
+    }
+    out
+}

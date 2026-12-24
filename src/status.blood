@@ -1,0 +1,165 @@
+namespace nectr
+
+@derive(std.Json, Eq)
+pub struct Process { pub name: str, pub cpu_percent: f64, pub memory: u64 }
+
+@derive(std.Json)
+pub struct Status {
+    pub chip: str = ""
+    pub cores: u64 = 0
+    /// Average number of programs waiting for a core over the last minute.
+    pub load: f64 = 0.0
+    pub memory_total: u64 = 0
+    pub memory_used: u64 = 0
+    pub disk_total: u64 = 0
+    pub disk_free: u64 = 0
+    pub battery: str = ""
+    pub uptime_seconds: u64 = 0
+    pub top: Vec<Process> = []
+}
+
+fn words(line: str) -> Vec<str> { [w.clone() for w in line.replace("\t", " ").split(" ") if !w.is_empty()] }
+
+fn number(text: str) -> u64 { std.num.parse_u64(text.trim()) ?? 0 }
+
+/// Total and available bytes from `df -k PATH`.
+pub fn read_df(text: str) -> (u64, u64) {
+    let lines = text.lines()
+    if lines.len() < 2 { return (0, 0) }
+    let cells = words(lines[1])
+    if cells.len() < 4 { return (0, 0) }
+    (number(cells[1]) * 1024, number(cells[3]) * 1024)
+}
+
+/// Used bytes from `vm_stat`: app memory, wired memory and what the compressor holds.
+pub fn read_vm_stat(text: str, page: u64) -> u64 {
+    let used: u64 = 0
+    let purgeable: u64 = 0
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        let count = number(parts[1].replace(".", ""))
+        if parts[0] == "Anonymous pages" || parts[0] == "Pages wired down" || parts[0] == "Pages occupied by compressor" { used = used + count }
+        if parts[0] == "Pages purgeable" { purgeable = count }
+    }
+    (used - std.num.min(purgeable, used)) * page
+}
+
+/// The charge and state from `pmset -g batt`, such as `79%, charging`; empty without a battery.
+pub fn read_battery(text: str) -> str {
+    for line in text.lines() {
+        if !line.contains("InternalBattery") { continue }
+        let parts = line.split(";")
+        let cells = words(parts[0])
+        if parts.len() < 2 || cells.is_empty() { return "" }
+        return "${cells[cells.len() - 1]}, ${parts[1].trim()}"
+    }
+    ""
+}
+
+/// Rows of `ps -Aceo pcpu=,rss=,comm= -r`, busiest first.
+pub fn read_ps(text: str, limit: u64) -> Vec<Process> {
+    let out: Vec<Process> = []
+    for line in text.lines() {
+        if out.len() >= limit { break }
+        let cells = words(line)
+        if cells.len() < 3 { continue }
+        let name = std.text.join(cells.slice(2, cells.len()), " ")
+        out.push(Process { name, cpu_percent: std.num.parse_f64(cells[0]) ?? 0.0, memory: number(cells[1]) * 1024 })
+    }
+    out
+}
+
+/// Seconds since start from `kern.boottime`, such as `{ sec = 1797947988, usec = 0 } Tue ...`.
+pub fn read_uptime(text: str, now_seconds: u64) -> u64 {
+    let cells = words(text.replace(",", " "))
+    if cells.len() < 4 { return 0 }
+    let booted = number(cells[3])
+    if booted == 0 || booted > now_seconds { 0 } else { now_seconds - booted }
+}
+
+/// Like `ask`, for tools that report small problems through their exit code but still answer.
+pub fn ask_anyway(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let ran = try std.sys.Process.run_status(tool(program, args))
+    match ran { .Ok(out) => if out.timed_out { "" } else { out.stdout.clone() }, .Err(_) => "" }
+}
+
+fn tool(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000
+    cmd
+}
+
+/// Runs one macOS tool with a time limit; a tool that fails leaves its part of the report blank.
+pub fn ask(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = tool(program, args)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match ran { .Some(out) => out.stdout.clone(), .None => "" }
+}
+
+pub fn read_status() -> Status needs { std.sys.Process, std.sys.Clock } {
+    let tools: Vec<std.sys.Command> = [
+        tool("/usr/sbin/sysctl", ["-n", "hw.memsize", "hw.ncpu", "hw.pagesize", "vm.loadavg", "kern.boottime", "machdep.cpu.brand_string"]),
+        tool("/usr/bin/vm_stat", []),
+        tool("/bin/df", ["-k", "/System/Volumes/Data"]),
+        tool("/usr/bin/pmset", ["-g", "batt"]),
+        tool("/bin/ps", ["-Aceo", "pcpu=,rss=,comm=", "-r"]),
+    ]
+    // All at once; if that can't start, one after another.
+    let ran: Option<Vec<std.sys.Output>> = try std.sys.run_batch(tools, tools.len())
+    let said = match ran { .Some(outs) => [o.stdout.clone() for o in outs], .None => [ask(t.program, t.args) for t in tools] }
+    let sys = said[0].lines()
+    let out = Status {}
+    let page: u64 = 0
+    if sys.len() >= 6 {
+        out.memory_total = number(sys[0])
+        out.cores = number(sys[1])
+        page = number(sys[2])
+        let load = words(sys[3])
+        if load.len() > 1 { out.load = std.num.parse_f64(load[1]) ?? 0.0 }
+        out.uptime_seconds = read_uptime(sys[4], (std.sys.Clock.wall().ns / 1000000000).to_u64())
+        out.chip = sys[5].clone()
+    }
+    out.memory_used = read_vm_stat(said[1], page)
+    let (total, free) = read_df(said[2])
+    out.disk_total = total
+    out.disk_free = free
+    out.battery = read_battery(said[3])
+    out.top = read_ps(said[4], 5)
+    out
+}
+
+fn duration(seconds: u64) -> str {
+    let days = seconds / 86400
+    let hours = seconds % 86400 / 3600
+    if days > 0 { "${days}d ${hours}h" } else { "${hours}h ${seconds % 3600 / 60}m" }
+}
+
+fn bar(part: u64, whole: u64) -> str {
+    let filled = if whole == 0 { 0 } else { std.num.min(part / (whole / 20 + 1), 20) }
+    let out = ""
+    for i in 0..20 { out.push(if i < filled { "█" } else { "░" }) }
+    out
+}
+
+fn one_decimal(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn render_status(s: Status) -> str {
+    let out = ""
+    let disk_used = s.disk_total - std.num.min(s.disk_free, s.disk_total)
+    out.push("${left("Chip", 10)}${s.chip}, ${s.cores} cores\n")
+    out.push("${left("Load", 10)}${one_decimal(s.load)} over the last minute\n")
+    out.push("${left("Memory", 10)}${bar(s.memory_used, s.memory_total)}  ${human(s.memory_used)} of ${human(s.memory_total)} used\n")
+    out.push("${left("Disk", 10)}${bar(disk_used, s.disk_total)}  ${human(s.disk_free)} free of ${human(s.disk_total)}\n")
+    if !s.battery.is_empty() { out.push("${left("Battery", 10)}${s.battery}\n") }
+    out.push("${left("Uptime", 10)}${duration(s.uptime_seconds)}\n")
+    if !s.top.is_empty() {
+        out.push("\n${right("CPU", 7)}${right("Memory", 11)}  Busiest programs\n")
+        for p in s.top { out.push("${right("${one_decimal(p.cpu_percent)}%", 7)}${right(human(p.memory), 11)}  ${terminal_safe(p.name)}\n") }
+    }
+    out
+}

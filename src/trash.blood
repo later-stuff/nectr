@@ -1,0 +1,211 @@
+namespace nectr
+
+/// One item and where it goes.
+@derive(std.Json, Eq)
+pub struct Move { pub origin: str, pub dest: str, pub bytes: u64 }
+
+/// Everything one command moved. Written before the first move, so `undo` always knows.
+@derive(std.Json)
+pub struct Batch { pub id: str, pub command: str, pub moves: Vec<Move> }
+
+pub struct Item { pub path: str, pub bytes: u64 }
+
+/// What a command may move. Anything else is refused, whatever the plan says.
+pub enum Permit {
+    Inside { roots: Vec<str> },
+    /// Like `Inside`, plus folders inside `support` that carry one of the exact web cache names.
+    Caches { roots: Vec<str>, support: Option<str> },
+    Exactly { paths: Vec<str> },
+}
+
+pub struct Problem { pub path: str, pub reason: str }
+pub struct Moved { pub bytes: u64 = 0, pub count: u64 = 0, pub problems: Vec<Problem> = [] }
+
+pub enum TrashError { Io { path: str, reason: str }, Journal { path: str } }
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "it doesn't exist",
+        .Denied => "macOS denied access",
+        .Exists | .NotEmpty => "something is already there",
+        .Other { code } => if code == 1 { "macOS denied access" } else if code == 18 { "it is on another disk" } else { "error $code" },
+        .NotDir | .IsDir | .Invalid | .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock => "the file system refused",
+    }
+}
+
+fn inside_any(path: str, roots: Vec<str>) -> bool {
+    for root in roots { if path != root && within(path, root) { return true } }
+    false
+}
+
+fn allowed(path: str, permit: Permit) -> bool {
+    match permit {
+        .Inside { roots } => inside_any(path, roots),
+        .Caches { roots, support } => inside_any(path, roots) || match support {
+            .Some(dir) => path != dir && within(path, dir) && is_web_cache_name(std.path.file_name(path) ?? ""),
+            .None => false,
+        },
+        .Exactly { paths } => paths.contains(path)
+    }
+}
+
+/// Why `path` must not be moved, or `None` when it may be.
+pub fn refusal(home: str, path: str, permit: Permit, keep: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || std.path.normalize(path) != path { return .Some("the path is not absolute and plain") }
+    if within(home, path) || within(state_dir(home), path) { return .Some("it contains your home folder or nectr's own files") }
+    if !allowed(path, permit) { return .Some("it is outside the folders this command may touch") }
+    if is_kept(path, keep) { return .Some("it is on your keep list") }
+    let parent = std.path.parent(path) ?? "/"
+    // A link anywhere above the item could point the move somewhere else entirely.
+    let real = std.sys.Fs.resolve(parent) ?? ""
+    let real_home = std.sys.Fs.resolve(home) ?? ""
+    let expected = if within(parent, home) { "${real_home}${parent[home.len()..parent.len()]}" } else { parent.clone() }
+    if real != expected { return .Some("a folder above it is a link") }
+    let info = try std.sys.Fs.lstat(path)
+    let .Ok(st) = info else { return .Some("it no longer exists") }
+    if st.kind is .Symlink { return .Some("it is a link") }
+    .None
+}
+
+priv fn journal_dir(home: str) -> str { std.path.join(state_dir(home), "history") }
+priv fn journal_path(home: str, id: str) -> str { std.path.join(journal_dir(home), "${id}.json") }
+
+priv fn trash_folder(home: str, id: str) -> str { std.path.join(home, ".Trash/nectr $id") }
+
+/// `stamp`, or `stamp 2` and so on when that batch exists, so no batch replaces another's journal.
+fn fresh_id(home: str, stamp: str) -> str needs { std.sys.Fs } {
+    let id = stamp.clone()
+    let n: u64 = 2
+    while (std.sys.Fs.exists(journal_path(home, id)) ?? true) || (std.sys.Fs.exists(trash_folder(home, id)) ?? true) {
+        if n > 1000 { break }
+        id = "$stamp $n"
+        n = n + 1
+    }
+    id
+}
+
+fn free_name(taken: Vec<str>, name: str) -> str {
+    let candidate = name.clone()
+    let n: u64 = 2
+    while taken.contains(candidate) {
+        candidate = "$name $n"
+        n = n + 1
+    }
+    candidate
+}
+
+/// Moves `items` into one new folder in the Trash. Nothing is ever deleted. `first_required` stops
+/// the batch when the first item can't be moved, for commands where the rest only make sense after it.
+pub fn move_to_trash(home: str, stamp: str, command: str, items: Vec<Item>, permit: Permit, keep: Vec<str>, first_required: bool) -> Moved needs { std.sys.Fs } fails { TrashError } {
+    let out = Moved {}
+    let id = fresh_id(home, stamp)
+    let folder = trash_folder(home, id)
+    let moves: Vec<Move> = []
+    let names: Vec<str> = []
+    let first = true
+    for item in items {
+        if refusal(home, item.path, permit, keep) is .Some(reason) {
+            out.problems.push(Problem { path: item.path.clone(), reason: reason.clone() })
+            if first && first_required { return out }
+        } else {
+            let name = free_name(names, std.path.file_name(item.path) ?? "item")
+            names.push(name.clone())
+            moves.push(Move { origin: item.path.clone(), dest: std.path.join(folder, name), bytes: item.bytes })
+        }
+        first = false
+    }
+    if moves.is_empty() { return out }
+
+    let journal = journal_path(home, id)
+    let batch = Batch { id: id.clone(), command: command.clone(), moves: move moves }
+    try {
+        std.sys.Fs.make_dir_all(journal_dir(home))?
+        // Fails when the folder exists, which also stops two runs from sharing one journal.
+        std.sys.Fs.create_dir(folder)?
+        std.sys.write_text(journal, std.json.encode(batch))?
+    } catch {
+        std.sys.IoError { kind, path } => { fail TrashError.Io { path, reason: io_reason(kind) } }
+    }
+    for m in batch.moves {
+        let done = try std.sys.Fs.rename(m.origin, m.dest)
+        match done {
+            .Ok(_) => {
+                out.bytes = out.bytes + m.bytes
+                out.count = out.count + 1
+            }
+            .Err(e) => {
+                out.problems.push(Problem { path: m.origin.clone(), reason: io_reason(e.kind) })
+                if first_required && out.count == 0 { break }
+            }
+        }
+    }
+    out
+}
+
+/// Batch names, newest first.
+pub fn history(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(journal_dir(home)) ?? []
+    let ids = [e.name.replace(".json", "") for e in entries if e.name.ends_with(".json")]
+    ids.sort()
+    ids.reverse()
+    ids
+}
+
+pub fn read_batch(home: str, id: str) -> Batch needs { std.sys.Fs } fails { TrashError } {
+    let path = journal_path(home, id)
+    try { std.json.decode<Batch>(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { fail TrashError.Journal { path } }
+    }
+}
+
+/// Puts back everything from one batch that is still in the Trash. Never overwrites: when something
+/// new is already at the original place, the old copy stays in the Trash.
+pub fn undo(home: str, id: str) -> Moved needs { std.sys.Fs } fails { TrashError } {
+    let batch = read_batch(home, id)?
+    let folder = trash_folder(home, id)
+    let out = Moved {}
+    let left: Vec<Move> = []
+    for m in batch.moves {
+        // The journal is a file anyone could edit, so its paths are checked like any other input.
+        if !within(m.dest, folder) || std.path.normalize(m.dest) != m.dest || std.path.normalize(m.origin) != m.origin {
+            out.problems.push(Problem { path: m.origin.clone(), reason: "the history entry looks wrong" })
+            continue
+        }
+        let in_trash = try std.sys.Fs.lstat(m.dest)
+        let at_origin = try std.sys.Fs.lstat(m.origin)
+        if in_trash is .Err(_) {
+            // Present at the origin means it was never moved, which needs no fixing.
+            if at_origin is .Err(_) { out.problems.push(Problem { path: m.origin.clone(), reason: "it is no longer in the Trash" }) }
+            continue
+        }
+        if at_origin is .Ok(_) {
+            out.problems.push(Problem { path: m.origin.clone(), reason: "a new one was created since; the old one is still in the Trash" })
+            left.push(m.clone())
+            continue
+        }
+        let done = try {
+            std.sys.Fs.make_dir_all(std.path.parent(m.origin) ?? "/")?
+            std.sys.Fs.rename(m.dest, m.origin)?
+        }
+        match done {
+            .Ok(_) => {
+                out.bytes = out.bytes + m.bytes
+                out.count = out.count + 1
+            }
+            .Err(e) => {
+                out.problems.push(Problem { path: m.origin.clone(), reason: io_reason(e.kind) })
+                left.push(m.clone())
+            }
+        }
+    }
+    try {
+        if left.is_empty() {
+            std.sys.Fs.remove(journal_path(home, id))?
+            // Only ever removes an empty folder; anything still inside keeps it.
+            if (std.sys.Fs.list(folder) ?? []).is_empty() { let _: Option<()> = try std.sys.Fs.remove(folder) }
+        } else {
+            std.sys.write_text(journal_path(home, id), std.json.encode(Batch { id: id.clone(), command: batch.command.clone(), moves: move left }))?
+        }
+    } catch { std.sys.IoError { kind, path } => { fail TrashError.Io { path, reason: io_reason(kind) } } }
+    out
+}

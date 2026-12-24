@@ -1,0 +1,346 @@
+namespace nectr
+
+pub const VERSION: str = "0.4.0"
+
+/// See what fills your Mac, clear caches safely, and remove apps with their files.
+@derive(cli.Command)
+pub enum Nectr {
+    @cli.Command(help: "Measure known cache folders")
+    Scan { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Browse a folder by size")
+    Analyze {
+        @cli.Command(positional: true, help: "Folder to open (default: your home folder)") path: Option<str>,
+        @cli.Command(help: "Print a list instead of opening the browser") plain: bool,
+        @cli.Command(short: "n", help: "Rows to print with --plain", default: "20") top: u64,
+        @cli.Command(help: "Measure again instead of using sizes from the last 5 minutes") fresh: bool,
+    },
+    @cli.Command(help: "Move caches to the Trash (previews unless --apply)")
+    Clean {
+        @cli.Command(positional: true, help: "Places to clean, by the names 'scan' shows") places: Vec<str>,
+        @cli.Command(help: "Move the items instead of previewing") apply: bool,
+        @cli.Command(short: "y", help: "Don't ask before moving") yes: bool,
+        @cli.Command(help: "List every item") all: bool,
+        @cli.Command(help: "Include items used in the last hour") include_busy: bool,
+    },
+    @cli.Command(help: "Move an app and its files to the Trash (previews unless --apply)")
+    Uninstall {
+        @cli.Command(positional: true, help: "The app's name") app: str,
+        @cli.Command(help: "Move the items instead of previewing") apply: bool,
+        @cli.Command(short: "y", help: "Don't ask before moving") yes: bool,
+    },
+    @cli.Command(help: "Find files of apps that are gone (previews unless --apply)")
+    Leftovers {
+        @cli.Command(positional: true, help: "Which ones to move, by the names the list shows") ids: Vec<str>,
+        @cli.Command(help: "Move the named ones instead of previewing") apply: bool,
+        @cli.Command(short: "y", help: "Don't ask before moving") yes: bool,
+        @cli.Command(help: "List all of them") all: bool,
+    },
+    @cli.Command(help: "Put back what the last clean, uninstall or leftovers moved")
+    Undo {
+        @cli.Command(positional: true, help: "Which one, as 'undo --list' shows (default: the latest)") id: Option<str>,
+        @cli.Command(help: "List what can be undone") list: bool,
+    },
+    @cli.Command(help: "Show disk, memory, battery and the busiest programs")
+    Status {
+        @cli.Command(help: "Print JSON") json: bool,
+        @cli.Command(short: "w", help: "Refresh every 2 seconds until Ctrl-C") watch: bool,
+    },
+    @cli.Command(help: "Show or add to the paths nectr never moves")
+    Keep {
+        @cli.Command(positional: true, help: "Path to protect") path: Option<str>,
+        @cli.Command(help: "Stop protecting the path") remove: bool,
+    },
+    @cli.Command(help: "Print a completion script")
+    Completions { @cli.Command(positional: true, help: "bash, zsh or fish") shell: str },
+}
+
+fn fault(message: str) -> UserError { UserError { message: message.clone() } }
+
+fn io_fault(kind: std.sys.IoKind, path: str) -> UserError { UserError { message: "${terminal_safe(path)}: ${io_reason(kind)}" } }
+
+fn trash_fault(e: TrashError) -> UserError {
+    match e {
+        .Io { path, reason } => UserError { message: "${terminal_safe(path)}: $reason" },
+        .Journal { path } => UserError { message: "can't read the history file ${terminal_safe(path)}" },
+    }
+}
+
+/// Prints to standard output. A closed pipe, as in `nectr scan | head`, is not an error.
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+fn home_dir() -> str needs { std.sys.Env } fails { UserError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") || home == "/" || std.path.normalize(home) != home { fail fault("HOME is not set to a normal full path") }
+    home
+}
+
+/// Turns what the user typed into a plain full path.
+pub fn full_path(typed: str, home: str, cwd: str) -> str {
+    if typed == "~" { return home.clone() }
+    if typed.starts_with("~/") { return std.path.normalize(std.path.join(home, typed[2..typed.len()].clone())) }
+    std.path.normalize(std.path.join(cwd, typed))
+}
+
+fn load_keep(home: str) -> Vec<str> needs { std.sys.Fs } fails { UserError } {
+    try { read_keep(home)? } catch {
+        std.sys.IoError { kind, path } => { fail io_fault(kind, path) }
+        std.Malformed { .. } => { fail fault("the keep list is damaged, so nothing was changed") }
+    }
+}
+
+/// Asks before changing anything. Without a terminal to ask on, only `--yes` goes ahead.
+fn confirm(question: str, yes: bool) -> bool needs { std.sys.Stdio } fails { UserError } {
+    if yes { return true }
+    if !std.sys.Stdio.is_tty(0) { fail fault("add --yes to go ahead without being asked") }
+    say("$question [y/N] ")
+    let typed = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut typed) ?? 0
+    let answer = std.text.lower((typed.to_str() ?? "").trim())
+    answer == "y" || answer == "yes"
+}
+
+/// Names a batch by local time, so names sort by age.
+fn batch_id() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t = std.time.local(now) ?? std.time.at_offset(now, 0)
+    std.time.format_civil(t, "%Y-%m-%d %H.%M.%S")
+}
+
+fn show_result(verb: str, done: Moved) -> u8 needs { std.sys.Stdio } {
+    say("$verb ${items_text(done.count)}, ${human(done.bytes)}\n")
+    for p in done.problems { std.sys.Stdio.eprintln("skipped ${terminal_safe(p.path)}: ${p.reason}") }
+    if done.count == 0 && !done.problems.is_empty() { 1 } else { 0 }
+}
+
+fn trash_hint() -> str { "Empty the Trash to get the space back, or run 'nectr undo' to put everything back.\n" }
+
+/// `apply` moves things; `yes` skips the question.
+@derive(Copy)
+pub struct Consent { pub apply: bool, pub yes: bool }
+
+@derive(Copy)
+pub struct CleanView { pub all: bool, pub include_busy: bool }
+
+pub fn run_clean(home: str, ids: Vec<str>, consent: Consent, show: CleanView) -> u8 needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+    let chosen = choose(known_places(), ids)?
+    let keep = load_keep(home)?
+    let running: Set<str> = Set.new()
+    for pid in words(ask("/bin/ps", ["-axo", "pid="]).replace("\n", " ")) { let _ = running.insert(pid.clone()) }
+    let now = std.sys.Clock.wall().ns
+    let web = place_named(chosen, "web") is .Some(_)
+    let plans: Vec<PlacePlan> = []
+    let files = ""
+    scope {
+        // Asking which files are open takes a while, so it runs while the sizes are measured.
+        let asking = fork { if web { ask_anyway("/usr/sbin/lsof", ["-n", "-P", "-w", "-Fn"]) } else { "" } }
+        plans = plan_places(home, chosen, keep, now, show.include_busy, running)
+        files = std.tasks.Task.join_ok(move asking)
+    }
+    if web { hold_open(mut plans, files, home, std.sys.Fs.resolve(home) ?? home) }
+    say(render_plan(home, plans, show.all))
+    let items: Vec<Item> = []
+    for p in plans { for item in p.items { items.push(Item { path: item.path.clone(), bytes: item.bytes }) } }
+    if items.is_empty() {
+        say("Nothing to clean.\n")
+        return 0
+    }
+    if !consent.apply {
+        say("This was a preview. Add --apply to move these to the Trash.\n")
+        return 0
+    }
+    if !confirm("Move ${items_text(items.len())} to the Trash?", consent.yes)? {
+        say("Nothing was changed.\n")
+        return 0
+    }
+    let permit = Permit.Caches {
+        roots: [std.path.join(home, p.path) for p in chosen if !p.web],
+        support: if web { .Some(std.path.join(home, "Library/Application Support")) } else { .None },
+    }
+    let done = try { move_to_trash(home, batch_id(), "clean", items, permit, keep, false)? } catch { e => { fail trash_fault(e) } }
+    forget(home)
+    let code = show_result("Moved", done)
+    if done.count > 0 { say(trash_hint()) }
+    code
+}
+
+pub fn run_uninstall(home: str, name: str, consent: Consent) -> u8 needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+    let app = find_app(home, name)?
+    let keep = load_keep(home)?
+    let bundle = ask("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"]).trim()
+    let plan = plan_uninstall(home, app, bundle)?
+    let total: u64 = 0
+    say("${terminal_safe(plan.name)} (${plan.bundle})\n")
+    for item in plan.items {
+        total = total + item.bytes
+        say("${right(human(item.bytes), 10)}  ${terminal_safe(item.path)}\n")
+    }
+    say("${right(human(total), 10)}  Total\n")
+    if !plan.maybe.is_empty() {
+        say("\nMay also belong to this app, but matched only by name, so nectr leaves them:\n")
+        for path in plan.maybe { say("            ${terminal_safe(path)}\n") }
+    }
+    say("\n")
+    if !consent.apply {
+        say("This was a preview. Add --apply to move these to the Trash.\n")
+        return 0
+    }
+    let running = ask("/bin/ps", ["-axo", "comm="])
+    if running.is_empty() { fail fault("can't tell whether the app is running, so nothing was changed") }
+    if is_running(app, running) { fail fault("${terminal_safe(plan.name)} is running. Quit it and try again.") }
+    if !confirm("Move ${items_text(plan.items.len())} to the Trash?", consent.yes)? {
+        say("Nothing was changed.\n")
+        return 0
+    }
+    let permit = Permit.Exactly { paths: [item.path.clone() for item in plan.items] }
+    let done = try { move_to_trash(home, batch_id(), "uninstall ${plan.name}", plan.items, permit, keep, true)? } catch { e => { fail trash_fault(e) } }
+    forget(home)
+    let code = show_result("Moved", done)
+    if done.count > 0 { say(trash_hint()) } else { say("The app couldn't be moved, so its files were left alone. Try removing it in Finder.\n") }
+    code
+}
+
+/// Leftovers can hold the only copy of someone's data, so moving them always takes a name.
+pub fn run_leftovers(home: str, ids: Vec<str>, consent: Consent, all: bool) -> u8 needs { std.sys.Env, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+    if consent.apply && ids.is_empty() { fail fault("name what to move, such as: nectr leftovers com.example.app --apply") }
+    let keep = load_keep(home)?
+    let now = std.sys.Clock.wall().ns
+    let found = find_leftovers(home, installed_bundles(home)?, installed_commands(std.sys.Env.var("PATH") ?? ""), keep, now)
+    for id in ids {
+        let known = false
+        for l in found { if l.bundle == id { known = true } }
+        if !known { fail fault("'${terminal_safe(id)}' is not in the leftovers list") }
+    }
+    let chosen = if ids.is_empty() { move found } else { [l.clone() for l in found if ids.contains(l.bundle)] }
+    if chosen.is_empty() {
+        say("No leftovers found.\n")
+        return 0
+    }
+    say(render_leftovers(home, chosen, now, all || !ids.is_empty()))
+    say("These may include settings and documents the app stored. No app from the same developer is\ninstalled, and nothing here changed in the last $LEFT_DAYS days.\n")
+    if !consent.apply {
+        say("This was a preview. To move one to the Trash: nectr leftovers NAME --apply\n")
+        return 0
+    }
+    let items: Vec<Item> = []
+    for l in chosen { for item in l.items { items.push(Item { path: item.path.clone(), bytes: item.bytes }) } }
+    if !confirm("Move ${items_text(items.len())} to the Trash?", consent.yes)? {
+        say("Nothing was changed.\n")
+        return 0
+    }
+    let permit = Permit.Exactly { paths: [item.path.clone() for item in items] }
+    let done = try { move_to_trash(home, batch_id(), "leftovers", items, permit, keep, false)? } catch { e => { fail trash_fault(e) } }
+    forget(home)
+    let code = show_result("Moved", done)
+    if done.count > 0 { say(trash_hint()) }
+    code
+}
+
+pub fn run_undo(home: str, id: Option<str>, list: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { UserError } {
+    let ids = history(home)
+    if list {
+        if ids.is_empty() { say("Nothing to undo.\n") }
+        for one in ids {
+            let batch = try { read_batch(home, one)? } catch { e => { fail trash_fault(e) } }
+            say("${terminal_safe(one)}  ${terminal_safe(batch.command)}, ${items_text(batch.moves.len())}\n")
+        }
+        return 0
+    }
+    if ids.is_empty() {
+        say("Nothing to undo.\n")
+        return 0
+    }
+    let wanted = match id { .Some(x) => x.clone(), .None => ids[0].clone() }
+    if !ids.contains(wanted) { fail fault("no history entry '${terminal_safe(wanted)}'. Run 'nectr undo --list'.") }
+    let done = try { undo(home, wanted)? } catch { e => { fail trash_fault(e) } }
+    forget(home)
+    show_result("Restored", done)
+}
+
+pub fn run_keep(home: str, cwd: str, path: Option<str>, remove: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { UserError } {
+    let keep = load_keep(home)?
+    let .Some(typed) = path else {
+        if remove { fail fault("name the path to stop protecting") }
+        if keep.is_empty() { say("The keep list is empty. Add a path with 'nectr keep PATH'.\n") }
+        for kept in keep { say("${terminal_safe(kept)}\n") }
+        return 0
+    }
+    let full = full_path(typed, home, cwd)
+    if full.contains("\n") { fail fault("paths with line breaks can't go on the keep list") }
+    let had = keep.contains(full)
+    if remove && !had { fail fault("${terminal_safe(full)} is not on the keep list") }
+    if !remove && !(std.sys.Fs.exists(full) ?? false) { fail fault("${terminal_safe(full)} doesn't exist") }
+    let next = [k.clone() for k in keep if k != full]
+    if !remove { next.push(full.clone()) }
+    try { write_keep(home, next)? } catch { std.sys.IoError { kind, path } => { fail io_fault(kind, path) } }
+    say(if remove { "No longer protected: ${terminal_safe(full)}\n" } else { "Protected: ${terminal_safe(full)}\n" })
+    0
+}
+
+fn completions(shell: str) -> str fails { UserError } {
+    let kind = if shell == "bash" { cli.Shell.Bash } else if shell == "zsh" { cli.Shell.Zsh } else if shell == "fish" { cli.Shell.Fish } else { fail fault("the shell must be bash, zsh or fish") }
+    let spec = cli.root("nectr", "")
+    cli.Command.spec<Nectr>(mut spec, cli.ROOT_CMD)
+    cli.complete(spec, kind)
+}
+
+fn dispatch(cmd: Nectr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, Look, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { UserError } {
+    let home = home_dir()?
+    let cwd = std.sys.Env.var("PWD") ?? home.clone()
+    match cmd {
+        .Scan { json } => {
+            let found = scan(home, known_places())
+            say(if json { scan_json(home, found) } else { render(found) })
+            0
+        }
+        .Analyze { path, plain, top, fresh } => {
+            let dir = full_path(path ?? home.clone(), home, cwd)
+            // Open the real folder when the path is a link, as `cd` would.
+            let real = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { kind, .. } => { fail io_fault(kind, dir) } }
+            if !plain && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return browse(real) }
+            let now = std.sys.Clock.wall().ns
+            let changed = try { Look.describe(real)?.modified.ns } catch { std.sys.IoError { kind, .. } => { fail io_fault(kind, real) } }
+            if !fresh {
+                if recall(home, real, changed, now) is .Some((rows, age)) {
+                    say("${render_rows(real, rows, top)}${age_text(age)}")
+                    return 0
+                }
+            }
+            let rows = try { sized_rows(real)? } catch { std.sys.IoError { kind, .. } => { fail io_fault(kind, real) } }
+            say(render_rows(real, rows, top))
+            remember(home, real, changed, now, rows)
+            0
+        }
+        .Clean { places, apply, yes, all, include_busy } => run_clean(home, places, Consent { apply, yes }, CleanView { all, include_busy })?,
+        .Uninstall { app, apply, yes } => run_uninstall(home, app, Consent { apply, yes })?,
+        .Leftovers { ids, apply, yes, all } => run_leftovers(home, ids, Consent { apply, yes }, all)?,
+        .Undo { id, list } => run_undo(home, id, list)?,
+        .Status { json, watch } => {
+            if json && watch { fail fault("use --json or --watch, not both") }
+            loop {
+                let now = read_status()
+                if json { say("${std.json.encode_pretty(now)}\n") } else { say("${if watch { "\u{1b}[H\u{1b}[2J" } else { "" }}${render_status(now)}") }
+                if !watch { break }
+                std.sys.Clock.sleep(std.time.millis(2000))
+            }
+            0
+        }
+        .Keep { path, remove } => run_keep(home, cwd, path, remove)?,
+        .Completions { shell } => {
+            say(completions(shell)?)
+            0
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Look.Mac, walk.DarwinBulkSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        cli.run_as<Nectr>("nectr", "nectr $VERSION") { cmd =>
+            try { dispatch(cmd)? } catch {
+                UserError { message } => {
+                    std.sys.Stdio.eprintln("nectr: $message")
+                    1
+                }
+            }
+        }
+    }
+}

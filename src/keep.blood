@@ -1,0 +1,32 @@
+namespace nectr
+
+/// Where nectr stores its own files.
+pub fn state_dir(home: str) -> str { std.path.join(home, "Library/Application Support/nectr") }
+
+priv fn keep_file(home: str) -> str { std.path.join(state_dir(home), "keep.txt") }
+
+/// Whether `path` is `dir` or sits inside it.
+pub fn within(path: str, dir: str) -> bool { path == dir || path.starts_with("${dir}/") }
+
+/// Paths the user never wants moved. A list that exists but can't be read is a failure, so a
+/// broken list never looks like an empty one.
+pub fn read_keep(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = keep_file(home)
+    if !std.sys.Fs.exists(file)? { return [] }
+    [line.clone() for line in std.sys.Fs.read_text(file)?.lines() if !line.is_empty()]
+}
+
+pub fn write_keep(home: str, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state_dir(home))?
+    let text = ""
+    for p in paths { text.push("$p\n") }
+    std.sys.write_text(keep_file(home), text)?
+}
+
+/// Moving `path` would take a kept path with it, or `path` is inside one.
+pub fn is_kept(path: str, keep: Vec<str>) -> bool {
+    for k in keep {
+        if within(path, k) || within(k, path) { return true }
+    }
+    false
+}

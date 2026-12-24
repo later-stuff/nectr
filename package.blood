@@ -1,0 +1,15 @@
+Package {
+    name: "nectr"
+    version: "0.4.0"
+    src: "src"
+    entry: "nectr.main"
+    toolchain: "0.0.21"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    // No C code of its own; the terminal screen in `analyze` talks to the terminal through libc.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

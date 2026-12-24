@@ -1,0 +1,210 @@
+namespace nectr
+
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+    /// Folders or files that could not be read, so `bytes` is a lower bound.
+    pub unreadable: u64 = 0
+    /// When the newest file was last written, in nanoseconds since 1970; 0 when there are none.
+    pub newest: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Measured { usage: Usage }, Missing, Link, Unreadable }
+
+pub struct Finding { pub place: Place, pub outcome: Outcome }
+
+/// Enough to keep the disk busy; more only makes macOS threads wait on each other.
+const MAX_READERS: u64 = 8
+
+/// One folder to read, for item number `item`.
+struct Job { path: str, item: u64, dev: u64 }
+
+/// Running totals for one item. Any thread may read them while the scan is still going.
+pub struct Tally {
+    pub bytes: std.sync.Atomic<u64>
+    pub files: std.sync.Atomic<u64>
+    pub unreadable: std.sync.Atomic<u64>
+    pub newest: std.sync.Atomic<i64>
+}
+
+pub fn new_tallies(count: u64) -> Vec<Tally> {
+    [Tally { bytes: std.sync.Atomic.new(0), files: std.sync.Atomic.new(0), unreadable: std.sync.Atomic.new(0), newest: std.sync.Atomic.new(0) } for _ in 0..count]
+}
+
+pub fn Tally.usage(t: Tally) -> Usage {
+    Usage { bytes: t.bytes.load(.Acquire), files: t.files.load(.Acquire), unreadable: t.unreadable.load(.Acquire), newest: t.newest.load(.Acquire) }
+}
+
+/// The size of every item so far.
+pub fn sizes_now(tallies: Vec<Tally>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..tallies.len() { out.push(tallies[i].usage().bytes) }
+    out
+}
+
+fn raise(cell: std.sync.Atomic<i64>, to: i64) {
+    let now = cell.load(.Relaxed)
+    while now < to {
+        let (seen, done) = cell.compare_exchange(now, to, .AcqRel, .Relaxed)
+        if done { return }
+        now = seen
+    }
+}
+
+fn add(tally: Tally, bytes: u64, files: u64, newest: i64) {
+    let _ = tally.bytes.fetch_add(bytes, .AcqRel)
+    let _ = tally.files.fetch_add(files, .AcqRel)
+    raise(tally.newest, newest)
+}
+
+/// What every reader shares.
+struct Crew {
+    queue: std.sync.Channel<Job>
+    /// Folders found but not finished; the scan is over when this reaches zero.
+    open: std.sync.Atomic<u64>
+    /// Readers with nothing to do, which is when the others give work away.
+    idle: std.sync.Atomic<u64>
+    /// Files with several names already counted, as item, volume and file number.
+    seen: std.sync.Mutex<Set<(u64, u64, u64)>>
+}
+
+fn read_job(job: Job, crew: Crew, tally: Tally, mut mine: Vec<Job>, mut scratch: std.bytes.Bytes) needs { Look } {
+    let got = try Look.contents(job.path, job.dev, mut scratch)
+    let .Ok(found) = move got else {
+        let _ = tally.unreadable.fetch_add(1, .AcqRel)
+        return
+    }
+    let bytes = found.bytes
+    let files = found.files
+    if !found.linked.is_empty() {
+        crew.seen.with { mut seen =>
+            for file in found.linked {
+                if seen.insert((job.item, job.dev, file.inode)) {
+                    bytes = bytes + file.len
+                    files = files + 1
+                }
+            }
+        }
+    }
+    if found.unreadable > 0 { let _ = tally.unreadable.fetch_add(found.unreadable, .AcqRel) }
+    add(tally, bytes, files, found.newest)
+    let _ = crew.open.fetch_add(found.folders.len(), .AcqRel)
+    for name in found.folders { mine.push(Job { path: std.path.join(job.path, name), item: job.item, dev: job.dev }) }
+}
+
+fn read_folders(crew: Crew, tallies: Vec<Tally>, turn: std.sync.Atomic<u64>, wanted: u64) needs { Look } {
+    let scratch = std.bytes.Bytes.new()
+    let mine: Vec<Job> = []
+    loop {
+        if mine.is_empty() {
+            let _ = crew.idle.fetch_add(1, .AcqRel)
+            let next = try crew.queue.recv()
+            let _ = crew.idle.fetch_sub(1, .AcqRel)
+            let .Ok(job) = move next else { return }
+            mine.push(move job)
+        }
+        let taken = try mine.pop()
+        let .Ok(job) = move taken else { continue }
+        if turn.load(.Acquire) == wanted { read_job(job, crew, tallies[job.item], mut mine, mut scratch) }
+        // Hand the oldest folders to idle readers: they sit higher up and usually hold more work.
+        let spare = std.num.min(crew.idle.load(.Acquire) * 4, mine.len() / 2)
+        for _ in 0..spare {
+            let given = try mine.swap_remove(0)
+            if move given is .Ok(job) { let _ = crew.queue.send(move job) }
+        }
+        if crew.open.fetch_sub(1, .AcqRel) == 1 { std.sync.Channel.close(crew.queue) }
+    }
+}
+
+/// Measures every path in one pass, adding to `tallies` as it goes. Symbolic links are never
+/// followed, other volumes are never entered, and within one item a file with several names counts
+/// once. Stops early when `turn` no longer equals `wanted`; the totals then cover only part.
+pub fn measure_into(paths: Vec<str>, tallies: Vec<Tally>, turn: std.sync.Atomic<u64>, wanted: u64) -> Vec<Outcome> needs { Look, std.tasks.Tasks } {
+    let outcomes: Vec<Outcome> = []
+    let jobs: Vec<Job> = []
+    for i in 0..paths.len() {
+        let described = try Look.describe(paths[i])
+        let outcome = match described {
+            .Err(e) => if e.kind is .NotFound { Outcome.Missing } else { Outcome.Unreadable },
+            .Ok(info) => match info.kind {
+                .Symlink => Outcome.Link,
+                .Other => Outcome.Unreadable,
+                .File => {
+                    add(tallies[i], info.len, 1, info.modified.ns)
+                    Outcome.Measured { usage: Usage {} }
+                }
+                .Dir => {
+                    jobs.push(Job { path: paths[i].clone(), item: i, dev: info.dev })
+                    Outcome.Measured { usage: Usage {} }
+                }
+            },
+        }
+        outcomes.push(outcome)
+    }
+    if !jobs.is_empty() {
+        let crew = Crew { queue: std.sync.Channel.new(0), open: std.sync.Atomic.new(jobs.len()), idle: std.sync.Atomic.new(0), seen: std.sync.Mutex.new(Set.new()) }
+        for job in move jobs { let _ = crew.queue.send(move job) }
+        std.tasks.parallel_for(MAX_READERS) { _ => read_folders(crew, tallies, turn, wanted) }
+        let Crew { queue, seen, .. } = move crew
+        std.sync.Channel.release(move queue)
+        let _ = std.sync.Mutex.into_inner(move seen)
+    }
+    for i in 0..outcomes.len() {
+        if outcomes[i] is .Measured { .. } {
+            let usage = tallies[i].usage()
+            // Nothing read and one failure means the folder itself was closed to us.
+            outcomes[i] = if usage.files == 0 && usage.unreadable == 1 && (Look.entries(paths[i]) ?? []).is_empty() { Outcome.Unreadable } else { Outcome.Measured { usage } }
+        }
+    }
+    outcomes
+}
+
+/// Measures several files or folders at once.
+pub fn measure_all(paths: Vec<str>) -> Vec<Outcome> needs { Look, std.tasks.Tasks } {
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    measure_into(paths, new_tallies(paths.len()), turn, 0)
+}
+
+pub fn measure(root: str) -> Outcome needs { Look, std.tasks.Tasks } { measure_all([root.clone()])[0] }
+
+pub fn Outcome.bytes(o: Outcome) -> u64 {
+    match o { .Measured { usage } => usage.bytes, .Missing | .Link | .Unreadable => 0 }
+}
+
+/// Adds two measurements. Anything measured wins over something that couldn't be.
+fn both(a: Outcome, b: Outcome) -> Outcome {
+    match (a, b) {
+        (.Measured { usage: x }, .Measured { usage: y }) => .Measured { usage: Usage {
+            bytes: x.bytes + y.bytes, files: x.files + y.files, unreadable: x.unreadable + y.unreadable, newest: std.num.max(x.newest, y.newest),
+        } },
+        (.Measured { .. }, _) | (_, .Missing) => a,
+        _ => b,
+    }
+}
+
+/// Measures every place under `home`, largest first.
+pub fn scan(home: str, places: Vec<Place>) -> Vec<Finding> needs { Look, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    let owner: Vec<u64> = []
+    for i in 0..places.len() {
+        let root = std.path.join(home, places[i].path)
+        if places[i].web {
+            for app in find_web_apps(root, Set.new()) {
+                for cache in app.caches {
+                    paths.push(cache.clone())
+                    owner.push(i)
+                }
+            }
+        } else {
+            paths.push(move root)
+            owner.push(i)
+        }
+    }
+    let outcomes = measure_all(paths)
+    let found = [Finding { place: p.clone(), outcome: .Missing } for p in places]
+    for i in 0..paths.len() { found[owner[i]].outcome = both(found[owner[i]].outcome, outcomes[i]) }
+    found.sort_by({ (a: Finding, b: Finding) -> std.Ordering => b.outcome.bytes().cmp(a.outcome.bytes()) })
+    found
+}

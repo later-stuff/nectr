@@ -1,0 +1,41 @@
+namespace nectr
+
+/// How `nectr clean` treats a place.
+@derive(Copy, Eq)
+pub enum Cleanup {
+    /// Included when no place is named.
+    Standard,
+    /// Cleaned only when named, because losing it can hurt.
+    OnRequest,
+    /// Never cleaned here; the note says what to do instead.
+    Never,
+}
+
+/// A folder worth measuring, relative to the home folder.
+pub struct Place {
+    pub id: str
+    pub label: str
+    pub path: str
+    /// What it costs to lose the contents.
+    pub note: str
+    pub cleanup: Cleanup = .Standard
+    /// True when each item belongs to a different app, so one busy item doesn't hold back the rest.
+    pub separate: bool = false
+    /// True when only the web caches found inside count, never the folder itself.
+    pub web: bool = false
+}
+
+/// Places never overlap, so their sizes can be added up.
+pub fn known_places() -> Vec<Place> {
+    [
+        Place { id: "apps", label: "App caches", path: "Library/Caches", note: "apps rebuild these", separate: true },
+        Place { id: "web", label: "Browser caches", path: "Library/Application Support", note: "browsers and web-based apps rebuild these", separate: true, web: true },
+        Place { id: "xcode", label: "Xcode build data", path: "Library/Developer/Xcode/DerivedData", note: "next build is slower", separate: true },
+        Place { id: "npm", label: "npm downloads", path: ".npm/_cacache", note: "downloaded again" },
+        Place { id: "cargo", label: "Cargo downloads", path: ".cargo/registry/cache", note: "downloaded again" },
+        Place { id: "gradle", label: "Gradle caches", path: ".gradle/caches", note: "downloaded again" },
+        Place { id: "logs", label: "App logs", path: "Library/Logs", note: "old logs are lost", cleanup: .OnRequest, separate: true },
+        Place { id: "tools", label: "Tool caches", path: ".cache", note: "may hold large models; review first", cleanup: .OnRequest, separate: true },
+        Place { id: "go", label: "Go modules", path: "go/pkg/mod", note: "use: go clean -modcache", cleanup: .Never },
+    ]
+}

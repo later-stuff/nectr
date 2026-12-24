@@ -1,0 +1,173 @@
+namespace nectr
+
+/// Files changed more recently than this mean something still uses them, app or not.
+pub const LEFT_DAYS: i64 = 30
+
+/// The files of one app that seems to be gone.
+pub struct Leftover { pub bundle: str, pub items: Vec<Item>, pub newest: i64 = 0 }
+
+pub fn Leftover.bytes(l: Leftover) -> u64 {
+    let sum: u64 = 0
+    for item in l.items { sum = sum + item.bytes }
+    sum
+}
+
+/// The developer part of a bundle ID, such as `com.example` in `com.example.app.helper`. `None` when
+/// the ID isn't in the usual form, because then there is no telling whose it is.
+pub fn developer(bundle: str) -> Option<str> {
+    if !valid_bundle(bundle) { return .None }
+    let parts = std.text.lower(bundle).split(".")
+    if parts.len() < 3 || parts[0].len() < 2 || parts[0].len() > 7 { return .None }
+    for c in parts[0].chars() { if c < 'a' || c > 'z' { return .None } }
+    .Some("${parts[0]}.${parts[1]}")
+}
+
+/// Bundle IDs from `mdfind -attr kMDItemCFBundleIdentifier`, one `path   name = id` per line.
+pub fn read_mdfind(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let parts = line.split("kMDItemCFBundleIdentifier = ")
+        if parts.len() == 2 && valid_bundle(parts[1].trim()) { out.push(parts[1].trim()) }
+    }
+    out
+}
+
+/// Every app in `dir` and one folder further down.
+fn apps_in(dir: str) -> Vec<str> needs { Look } {
+    let out: Vec<str> = []
+    for e in Look.entries(dir) ?? [] {
+        if !(e.kind is .Dir) { continue }
+        let path = std.path.join(dir, e.name)
+        if e.name.ends_with(".app") {
+            out.push(path)
+        } else {
+            for inner in Look.entries(path) ?? [] { if inner.kind is .Dir && inner.name.ends_with(".app") { out.push(std.path.join(path, inner.name)) } }
+        }
+    }
+    out
+}
+
+/// The bundle IDs of installed apps, from Spotlight and from the Applications folders, because
+/// either can miss some. Fails when one of them comes up empty: a short list would make files of
+/// installed apps look abandoned.
+pub fn installed_bundles(home: str) -> Vec<str> needs { Look, std.sys.Process } fails { UserError } {
+    let ids = read_mdfind(ask("/usr/bin/mdfind", ["-attr", "kMDItemCFBundleIdentifier", "kMDItemContentTypeTree == \"com.apple.application-bundle\""]))
+    if ids.is_empty() { fail UserError { message: "Spotlight isn't answering, so nectr can't tell which apps are installed" } }
+    let apps = apps_in("/Applications")
+    apps.append_move(apps_in(std.path.join(home, "Applications")))
+    let found: u64 = 0
+    // One app at a time: a single damaged app would otherwise hide the ones after it.
+    let commands = [tool("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"]) for app in apps]
+    let ran: Option<Vec<std.sys.Output>> = try std.sys.run_batch(commands, 8)
+    for o in ran ?? [] {
+        let id = o.stdout.trim()
+        if valid_bundle(id) {
+            ids.push(id)
+            found = found + 1
+        }
+    }
+    if found == 0 { fail UserError { message: "nectr can't read your Applications folder, so it can't tell which apps are installed" } }
+    ids
+}
+
+/// The names of every command on `path`, plus Homebrew's, in lowercase.
+pub fn installed_commands(path: str) -> Set<str> needs { Look } {
+    let out: Set<str> = Set.new()
+    for dir in "$path:/opt/homebrew/bin:/usr/local/bin".split(":") {
+        if !dir.starts_with("/") { continue }
+        for e in Look.entries(dir) ?? [] { let _ = out.insert(std.text.lower(e.name)) }
+    }
+    out
+}
+
+/// Whether part of `bundle` is the name of an installed command, as in `com.vercel.token`.
+fn has_command(bundle: str, commands: Set<str>) -> bool {
+    let parts = std.text.lower(bundle).split(".")
+    for i in 1..parts.len() { if parts[i].len() > 2 && commands.contains(parts[i]) { return true } }
+    false
+}
+
+/// The places leftovers are looked for. `Containers` and `Group Containers` belong to macOS, and
+/// `LaunchAgents` can still be starting something, so none of those are touched.
+fn leftover_paths(home: str, bundle: str) -> Vec<str> {
+    let lib = std.path.join(home, "Library")
+    [
+        "$lib/Application Support/$bundle",
+        "$lib/Caches/$bundle",
+        "$lib/HTTPStorages/$bundle",
+        "$lib/HTTPStorages/${bundle}.binarycookies",
+        "$lib/WebKit/$bundle",
+        "$lib/Logs/$bundle",
+        "$lib/Preferences/${bundle}.plist",
+        "$lib/Saved Application State/${bundle}.savedState",
+    ]
+}
+
+/// Files whose developer has no app installed and that nothing changed for `LEFT_DAYS`, largest first.
+pub fn find_leftovers(home: str, installed: Vec<str>, commands: Set<str>, keep: Vec<str>, now: i64) -> Vec<Leftover> needs { Look, std.tasks.Tasks } {
+    let present: Set<str> = Set.new()
+    for id in installed { if developer(id) is .Some(d) { let _ = present.insert(d.clone()) } }
+    // Something still starting in the background means its developer isn't gone either.
+    let agents = Look.entries(std.path.join(home, "Library/LaunchAgents")) ?? []
+    for dir in ["/Library/LaunchAgents", "/Library/LaunchDaemons"] { agents.append_move(Look.entries(dir) ?? []) }
+    for e in agents { if developer(e.name.replace(".plist", "")) is .Some(d) { let _ = present.insert(d.clone()) } }
+
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    let owner: Vec<u64> = []
+    let out: Vec<Leftover> = []
+    for dir in ["Application Support", "Caches", "HTTPStorages", "WebKit", "Logs"] {
+        for e in Look.entries("$home/Library/$dir") ?? [] {
+            let id = e.name.replace(".binarycookies", "")
+            let .Some(who) = developer(id) else { continue }
+            if who == "com.apple" || present.contains(who) || has_command(id, commands) || !seen.insert(id.clone()) { continue }
+            let mine = leftover_paths(home, id)
+            let kept = false
+            for p in mine { if is_kept(p, keep) { kept = true } }
+            if kept { continue }
+            for p in move mine {
+                paths.push(move p)
+                owner.push(out.len())
+            }
+            out.push(Leftover { bundle: id, items: [] })
+        }
+    }
+    let outcomes = measure_all(paths)
+    let whole: Vec<bool> = [true for _ in 0..out.len()]
+    for i in 0..paths.len() {
+        match outcomes[i] {
+            .Measured { usage } => {
+                // A part that can't be read might be in use, so it can't be called abandoned.
+                if usage.unreadable > 0 { whole[owner[i]] = false }
+                out[owner[i]].newest = std.num.max(out[owner[i]].newest, usage.newest)
+                out[owner[i]].items.push(Item { path: paths[i].clone(), bytes: usage.bytes })
+            }
+            .Unreadable => whole[owner[i]] = false,
+            .Missing | .Link => {}
+        }
+    }
+    let old = now - LEFT_DAYS * 86400 * 1000000000
+    let good: Vec<Leftover> = []
+    let at: u64 = 0
+    for l in move out {
+        if whole[at] && l.newest < old && l.bytes() > 0 { good.push(move l) }
+        at = at + 1
+    }
+    good.sort_by({ (a: Leftover, b: Leftover) -> std.Ordering => b.bytes().cmp(a.bytes()) })
+    good
+}
+
+pub fn render_leftovers(home: str, found: Vec<Leftover>, now: i64, all: bool) -> str {
+    let out = ""
+    let total: u64 = 0
+    for l in found { total = total + l.bytes() }
+    let shown = if all { found.len() } else { std.num.min(found.len(), 15) }
+    for l in found.view_of()[0..shown] {
+        let days = if l.newest > 0 { "unused for ${(now - l.newest) / 86400000000000} days" } else { "no files" }
+        out.push("${right(human(l.bytes()), 10)}  ${l.bundle}  ($days)\n")
+        for item in l.items { out.push("${right(human(item.bytes), 22)}  ~${terminal_safe(item.path[home.len()..item.path.len()].clone())}\n") }
+    }
+    if found.len() > shown { out.push("${right("", 10)}  and ${found.len() - shown} more (--all lists them)\n") }
+    out.push("\n${right(human(total), 10)}  Total\n")
+    out
+}

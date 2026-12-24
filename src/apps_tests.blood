@@ -1,0 +1,148 @@
+namespace nectr
+
+const S: str = "/Users/me/Library/Application Support"
+const DAY: i64 = 86400000000000
+
+fn none_running() -> Set<str> { Set.new() }
+
+fn web_only() -> Vec<Place> { [p.clone() for p in known_places() if p.web] }
+
+fn paths_of(plan: PlacePlan) -> Vec<str> {
+    let out = [i.path.clone() for i in plan.items]
+    out.sort()
+    out
+}
+
+/// A browser with one profile, a web-based app inside another one, and a folder that only looks alike.
+fn make_browsers() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$S/Maker/Browser/Local State", "{}")?
+    put("$S/Maker/Browser/ShaderCache/d", "12")?
+    put("$S/Maker/Browser/Default/Preferences", "{}")?
+    put("$S/Maker/Browser/Default/Code Cache/d", "123")?
+    put("$S/Maker/Browser/Default/History", "mine")?
+    put("$S/Maker/Browser/Default/Service Worker/d", "mine")?
+    put("$S/Maker/Browser/Extras/Cache/d", "not a profile")?
+    put("$S/Chat/Local State", "{}")?
+    put("$S/Chat/Cache/d", "1")?
+    put("$S/Chat/Partitions/one/GPUCache/d", "1")?
+    put("$S/Chat/inner/Local State", "{}")?
+    put("$S/Chat/inner/Preferences", "{}")?
+    put("$S/Chat/inner/Cache/d", "1")?
+    put("$S/Plain/Cache/d", "no marker")?
+}
+
+test "web caches are found by layout and nothing else is" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        make_browsers()?
+        let now = std.sys.Fs.lstat("$S/Chat/Cache/d")?.modified.ns + 2 * HOUR
+        let plan = plan_places(H, web_only(), [], now, false, none_running())[0].clone()
+        assert paths_of(plan) == [
+            "$S/Chat/Cache",
+            "$S/Chat/Partitions/one/GPUCache",
+            "$S/Chat/inner/Cache",
+            "$S/Maker/Browser/Default/Code Cache",
+            "$S/Maker/Browser/ShaderCache",
+        ]
+        let found = scan(H, web_only())
+        assert found[0].outcome.bytes() == 8
+    }
+}
+
+test "an open or recently used browser is skipped as a whole" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        make_browsers()?
+        std.sys.Fs.symlink("my-mac.local-123", "$S/Chat/SingletonLock")?
+        let written = std.sys.Fs.lstat("$S/Chat/Cache/d")?.modified.ns
+        let others: Set<str> = Set.new()
+        let _ = others.insert("99")
+        let with_it = others.clone()
+        let _ = with_it.insert("123")
+
+        let open = plan_places(H, web_only(), [], written + 2 * HOUR, true, with_it)[0].clone()
+        assert open.open == 1
+        assert open.items.len() == 3
+        // A lock whose process is gone was left by a crash.
+        let crashed = plan_places(H, web_only(), [], written + 2 * HOUR, false, others)[0].clone()
+        assert crashed.open == 0
+        assert crashed.items.len() == 5
+        // Without a process list nothing proves the app is closed.
+        assert plan_places(H, web_only(), [], written + 2 * HOUR, false, none_running())[0].open == 1
+
+        let busy = plan_places(H, web_only(), [], written, false, others)[0].clone()
+        assert busy.items.is_empty()
+        assert busy.busy == 3
+    }
+}
+
+test "the move check allows only exact cache names, and only when web caches were chosen" {
+    provide { std.sys.MemFs } {
+        make_browsers()?
+        put("$H/Documents/Cache/d", "mine")?
+        let on = Permit.Caches { roots: ["$H/Library/Caches"], support: .Some(S.clone()) }
+        let off = Permit.Caches { roots: ["$H/Library/Caches"], support: .None }
+        assert refusal(H, "$S/Chat/Cache", on, []) is .None
+        assert refusal(H, "$S/Chat/Cache", off, []) is .Some(_)
+        for bad in ["$S/Chat", "$S/Maker/Browser/Default", "$S/Maker/Browser/Default/History", "$S/Maker/Browser/Default/Service Worker", "$H/Documents/Cache"] {
+            assert refusal(H, bad, on, []) is .Some(_)
+            assert refusal(H, bad, off, []) is .Some(_)
+        }
+    }
+}
+
+test "developers are read only from ordinary bundle IDs" {
+    assert developer("com.Example.app.helper") == Option.Some("com.example")
+    for odd in ["com.example", "Slack", "ABCDE12345.com.example.app", "com.ex ample.app", "a.b.c", "1st.b.c", "com..b", "../com.a.b"] { assert developer(odd) is .None }
+}
+
+test "reads Spotlight's app list" {
+    let text = "/Applications/A B.app   kMDItemCFBundleIdentifier = com.example.a\n/x.app   kMDItemCFBundleIdentifier = (null)\n"
+    assert read_mdfind(text) == ["com.example.a"]
+}
+
+test "leftovers need a missing developer, old files and full access" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        put("$S/org.gone.app/data", "12345")?
+        put("$H/Library/Preferences/org.gone.app.plist", "12")?
+        put("$H/Library/Containers/org.gone.app/data", "mine")?
+        put("$S/com.here.old/data", "1")?
+        put("$S/com.agent.tool/data", "1")?
+        put("$H/Library/LaunchAgents/com.agent.tool.helper.plist", "1")?
+        put("$S/com.apple.thing/data", "1")?
+        put("$S/net.kept.app/data", "1")?
+        put("$S/Slack/data", "1")?
+        let written = std.sys.Fs.lstat("$S/org.gone.app/data")?.modified.ns
+        let keep: Vec<str> = ["$S/net.kept.app/data"]
+        let installed: Vec<str> = ["com.HERE.new"]
+        put("$S/com.tool.token/data", "1")?
+        put("/opt/homebrew/bin/Tool", "1")?
+        let commands = installed_commands("relative:/nowhere")
+        assert commands.contains("tool")
+
+        let found = find_leftovers(H, installed, commands, keep, written + 40 * DAY)
+        assert [l.bundle.clone() for l in found] == ["org.gone.app"]
+        assert [i.path.clone() for i in found[0].items] == ["$S/org.gone.app", "$H/Library/Preferences/org.gone.app.plist"]
+        assert found[0].bytes() == 7
+        assert find_leftovers(H, installed, commands, keep, written + 20 * DAY).is_empty()
+    }
+}
+
+test "an app with any file open keeps its caches" {
+    provide { std.sys.MemFs, Look.Disk, std.tasks.PoolTasks } {
+        make_browsers()?
+        let now = std.sys.Fs.lstat("$S/Chat/Cache/d")?.modified.ns + 2 * HOUR
+        let fresh = plan_places(H, web_only(), [], now, false, none_running())
+        assert fresh[0].items.len() == 5
+
+        let one = fresh.clone()
+        hold_open(mut one, "p12\nn/real/Library/Application Support/Maker/Browser/Default/Cookies\n", H, "/real")
+        assert one[0].open == 1
+        assert one[0].items.len() == 3
+        // A sibling with a similar name isn't the same app.
+        let other = fresh.clone()
+        hold_open(mut other, "n/real/Library/Application Support/Maker/Browser2/x\n", H, "/real")
+        assert other[0].items.len() == 5
+        let unknown = fresh.clone()
+        hold_open(mut unknown, "", H, "/real")
+        assert unknown[0].items.is_empty()
+    }
+}

@@ -1,0 +1,48 @@
+{
+  "name": "nectr",
+  "version": "0.4.0",
+  "description": "See what fills your Mac, clear caches safely, and remove apps with their files",
+  "keywords": [
+    "macos",
+    "cleaner",
+    "cache",
+    "disk-usage",
+    "cli"
+  ],
+  "license": "UNLICENSED",
+  "author": "Vivek Kornepalli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/later-stuff/nectr.git"
+  },
+  "bin": {
+    "nectr": "bin/nectr"
+  },
+  "files": [
+    "bin/nectr",
+    "licenses",
+    "CHANGELOG.md"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "sh scripts/build.sh",
+    "check": "blood check",
+    "test": "blood test",
+    "smoke": "sh scripts/smoke.sh",
+    "versions:check": "node scripts/sync-version.mjs --check",
+    "changeset": "changeset",
+    "version-packages": "changeset version && node scripts/sync-version.mjs"
+  },
+  "packageManager": "pnpm@11.22.0",
+  "devDependencies": {
+    "@changesets/cli": "3.2.0"
+  }
+}
