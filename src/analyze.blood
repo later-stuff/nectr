@@ -3,14 +3,27 @@ namespace nectr
 @derive(std.Json, Eq)
 pub struct Row { pub name: str, pub folder: bool, pub bytes: Option<u64> = .None }
 
-/// What the background worker tells the screen. `turn` says which visit it belongs to, so news
-/// about a folder the user already left is ignored.
+/// What the background workers tell the screen. `turn` says which visit to a folder it belongs to,
+/// so news about a folder the user already left is ignored.
 pub enum News {
     Listed { turn: u64, rows: Vec<Row> },
     /// Sizes so far; they grow until `Finished`.
     Sized { turn: u64, names: Vec<str>, sizes: Vec<u64> },
     Finished { turn: u64 },
     Failed { turn: u64 },
+    Vitals { status: Status },
+    /// Time for the next picture, if anything is moving.
+    Beat { files: u64 },
+    Cleanable { plans: Vec<PlacePlan> },
+    LeftBehind { found: Vec<Leftover>, now: i64 },
+    Installed { apps: Vec<AppRow> },
+    AppPlanned { plan: AppPlan },
+    CanUndo { batch: Batch },
+    Done { text: str },
+    Trouble { text: str },
+    /// The user clicked a tab or a row.
+    Open { tab: Tab },
+    Pick { row: u64 },
 }
 
 pub struct Visit { pub turn: u64, pub path: str }
@@ -102,6 +115,7 @@ pub fn Browser.hear(mut b: Browser, news: News) {
             b.working = false
             b.failed = true
         }
+        _ => {}
     }
 }
 
@@ -119,40 +133,9 @@ pub fn Browser.selected_folder(b: Browser) -> Option<str> {
     if b.at < b.rows.len() && b.rows[b.at].folder { .Some(child_path(b.path, b.rows[b.at].name)) } else { .None }
 }
 
-fn row_text(r: Row, largest: u64, width: u64) -> str {
-    let size = match r.bytes { .Some(n) => human(n), .None => "..." }
-    let filled = if largest == 0 { 0 } else { (r.bytes ?? 0) / (largest / 12 + 1) }
-    let bar = ""
-    for i in 0..12 { bar.push(if i < filled { "█" } else { " " }) }
-    let name = "${terminal_safe(r.name)}${if r.folder { "/" } else { "" }}"
-    left("${right(size, 10)}  ${bar}  $name", width)
-}
-
-pub fn draw_browser(b: Browser, mut v: tui.View<News>) {
-    let height = v.height().to_u64()
-    let width = v.width().to_u64()
-    let room = if height > 4 { height - 4 } else { 1 }
-    let first = if b.at >= room { b.at - room + 1 } else { 0 }
-    let total: u64 = 0
-    let largest: u64 = 0
-    for r in b.rows {
-        total = total + (r.bytes ?? 0)
-        largest = std.num.max(largest, r.bytes ?? 0)
-    }
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        v.text_untrusted(b.path, .{ bold: true })
-        v.text(if b.failed { "macOS denied access to this folder" } else if b.working { "${human(total)} so far, measuring" } else { human(total) }, .{ dim: true })
-        for i in first..std.num.min(first + room, b.rows.len()) {
-            v.text_untrusted(row_text(b.rows[i], largest, width), .{ reverse: i == b.at })
-        }
-        v.spacer(.Fill, .Fill)
-        v.text("Up/Down move   Enter open   Left back   q quit", .{ dim: true })
-    }
-}
-
 /// Measures folders for the screen until `visits` closes, reporting sizes as they grow. Leaving a
 /// folder raises `turn`, which stops the work still going on for it.
-fn worker(visits: std.sync.Channel<Visit>, news: std.sync.Channel<News>, turn: std.sync.Atomic<u64>, waker: terminal.Waker) needs { Look, std.tasks.Tasks, std.sys.Clock, terminal.TermWakeSys } {
+pub fn folder_worker(visits: std.sync.Channel<Visit>, news: std.sync.Channel<News>, turn: std.sync.Atomic<u64>, waker: terminal.Waker) needs { Look, std.tasks.Tasks, std.sys.Clock, terminal.TermWakeSys } {
     loop {
         let next = try visits.recv()
         let .Ok(visit) = move next else { break }
@@ -187,75 +170,4 @@ fn worker(visits: std.sync.Channel<Visit>, news: std.sync.Channel<News>, turn: s
         let _ = news.send(News.Finished { turn: mine })
         let _ = waker.wake()
     }
-}
-
-fn on_key(mut b: Browser, ev: terminal.Event, start: str) -> (tui.Action, bool) {
-    let last = if b.rows.is_empty() { 0 } else { b.rows.len() - 1 }
-    if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { return (.Quit, false) }
-    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
-        b.at = std.num.min(b.at + 1, last)
-        return (.Redraw, false)
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) {
-        b.at = if b.at > 0 { b.at - 1 } else { 0 }
-        return (.Redraw, false)
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
-        if b.selected_folder() is .Some(path) {
-            let to = path.clone()
-            b.go(to)
-            return (.Redraw, true)
-        }
-        return (.None, false)
-    }
-    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) {
-        // Stay inside the folder the user asked for.
-        if b.path == start { return (.None, false) }
-        let up = std.path.parent(b.path) ?? start.clone()
-        b.go(up)
-        return (.Redraw, true)
-    }
-    (.None, false)
-}
-
-/// Opens the interactive browser. It only reads; nothing can be deleted from here.
-pub fn browse(start: str) -> u8 needs { Look, std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-    let config = tui.RunConfig { title: "nectr" }
-    let rt = tui.Runtime.new<News>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-    let wake = terminal.WakeChannel.open()
-    defer terminal.WakeChannel.close(move wake)
-    let news = std.sync.Channel.new<News>(0)
-    defer std.sync.Channel.release(news)
-    let visits = std.sync.Channel.new<Visit>(0)
-    defer std.sync.Channel.release(visits)
-    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let state = Browser { path: start.clone() }
-    let waker = wake.waker()
-    let status: i32 = 0
-    scope {
-        let job = fork { worker(visits, news, turn, waker) }
-        let _ = visits.send(Visit { turn: 0, path: start.clone() })
-        status = tui.run(
-            mut rt, mut state, config, wake, news,
-            { mut b, mut v => draw_browser(b, mut v) },
-            { mut b, move msg =>
-                b.hear(msg)
-                tui.Action.Redraw
-            },
-            { mut b, ev, _ =>
-                let (action, moved) = on_key(mut b, ev, start)
-                if moved {
-                    turn.store(b.turn, .Release)
-                    let _ = visits.send(Visit { turn: b.turn, path: b.path.clone() })
-                }
-                action
-            },
-        )
-        // Stops the measuring that is still going on, then lets the worker finish.
-        turn.store(18446744073709551615, .Release)
-        std.sync.Channel.close(visits)
-        std.sync.Channel.close(news)
-        std.tasks.Task.join_ok(move job)
-    }
-    if status == 0 { 0 } else { 1 }
 }

@@ -1,0 +1,70 @@
+/// The look of the full-screen app: its colours and the few shapes it is made of.
+namespace nectr
+
+pub const GROUND: u32 = 0x120609
+pub const PANEL: u32 = 0x210b11
+pub const EDGE: u32 = 0x6b2430
+pub const TEXT: u32 = 0xf4e6e2
+pub const QUIET: u32 = 0xb8908f
+/// The mosquito's body, between the two text colours.
+pub const SKIN: u32 = 0xe0bdb8
+pub const DEEP: u32 = 0x7d1022
+pub const BLOOD: u32 = 0xc91f37
+pub const BRIGHT: u32 = 0xff5c61
+/// Nectar: the one warm colour, for whatever the user can act on.
+pub const AMBER: u32 = 0xf2b65e
+
+pub fn ink(hex: u32) -> tui.Color { tui.Color.hex(hex) }
+
+/// `text` cut or padded to exactly `width` cells, counting wide characters as two.
+pub fn cells(text: str, width: u64) -> str {
+    let out = if text.str_width() > width { ui.tokens.fit(text, width, .Middle) } else { text.clone() }
+    for _ in std.num.min(out.str_width(), width)..width { out.push(" ") }
+    out
+}
+
+/// The same, with the padding in front.
+pub fn cells_right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in std.num.min(text.str_width(), width)..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+/// `part` of `whole` in steps, without overflowing on sizes of many terabytes.
+pub fn steps(part: u64, whole: u64, count: u64) -> u64 {
+    if whole == 0 || count == 0 { return 0 }
+    let share = part.to_f64() / whole.to_f64() * count.to_f64() + 0.5
+    std.num.min(share.to_u64(), count)
+}
+
+/// A level line that ends on an eighth of a cell, always `width` cells wide. Anything above zero
+/// shows at least a sliver.
+pub fn level(part: u64, whole: u64, width: u64) -> str {
+    let ends: Vec<str> = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    let eighths = steps(part, whole, width * 8)
+    if part > 0 && whole > 0 && eighths == 0 && width > 0 { eighths = 1 }
+    let out = ""
+    for _ in 0..eighths / 8 { out.push("█") }
+    out.push(ends[eighths % 8])
+    cells(out, width)
+}
+
+/// Recent load as a pulse, newest on the right. `full` is the value that reaches the top.
+pub fn pulse(values: Vec<u64>, full: u64, width: u64) -> str {
+    let marks: Vec<str> = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let from = if values.len() > width { values.len() - width } else { 0 }
+    let out = ""
+    for _ in values.len() - from..width { out.push("▁") }
+    for i in from..values.len() { out.push(marks[steps(values[i], full, 7)]) }
+    out
+}
+
+/// A tube that is `part` of `whole` full.
+pub fn draw_tube(mut v: tui.View<News>, name: str, part: u64, whole: u64, width: u64, note: str) {
+    v.rich() { mut v =>
+        v.span("  ${cells(name, 8)}", .{ foreground: ink(QUIET) })
+        v.span(level(part, whole, width), .{ foreground: ink(BLOOD), background: ink(PANEL) })
+        v.span("  $note", .{ foreground: ink(TEXT) })
+    }
+}

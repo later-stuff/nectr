@@ -3,6 +3,14 @@
 See what fills your Mac, clear caches safely, and remove apps with their files. Written in [Blood](https://github.com/anomalyco/blood).
 
 ```sh
+nectr                       # the full-screen app
+```
+
+Everything is there: Home, Clean, Files, Apps and Leftovers. Use the arrow keys or the mouse, Space to tick, Enter to go on and `u` to undo. Nothing moves until you answer a question with `y`, and nectr checks every item again before it does.
+
+The same things work as commands:
+
+```sh
 nectr scan                  # measure known cache folders
 nectr analyze ~/Projects    # browse a folder by size
 nectr clean                 # preview; add --apply to move caches to the Trash
@@ -14,6 +22,8 @@ nectr undo                  # put the last batch back
 nectr status --watch        # disk, memory, battery, busiest programs
 nectr keep ~/.cache/models  # never move this path
 ```
+
+In a terminal, slow commands show a live line with what has been measured so far. It goes to standard error and disappears when the command is done, so piped and `--json` output is clean. Set `NO_COLOR` to show it without colour.
 
 ## Safety
 

@@ -1,0 +1,154 @@
+/// The work behind the full-screen app, done away from the screen so that it never freezes.
+namespace nectr
+
+pub struct AppRow { pub name: str, pub path: str, pub bytes: u64 }
+
+/// Something the user agreed to, named by what was on screen at the time.
+pub enum Deed {
+    Clean { ids: Vec<str>, shown: Vec<str> },
+    Leftovers { bundles: Vec<str>, shown: Vec<str> },
+    Uninstall { plan: AppPlan },
+    Undo { id: str },
+}
+
+pub enum Ask { Clean, Leftovers, Apps, PlanApp { path: str }, LastBatch, Do { deed: Deed } }
+
+/// Works out what `clean` would move right now, including which browsers are open.
+pub fn plans_now(home: str, places: Vec<Place>, keep: Vec<str>, include_busy: bool) -> Vec<PlacePlan> needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let running: Set<str> = Set.new()
+    for pid in words(ask("/bin/ps", ["-axo", "pid="]).replace("\n", " ")) { let _ = running.insert(pid.clone()) }
+    let now = std.sys.Clock.wall().ns
+    let web = place_named(places, "web") is .Some(_)
+    let plans: Vec<PlacePlan> = []
+    let files = ""
+    scope {
+        // Asking which files are open takes a while, so it runs while the sizes are measured.
+        let asking = fork { if web { ask_anyway("/usr/sbin/lsof", ["-n", "-P", "-w", "-Fn"]) } else { "" } }
+        plans = plan_places(home, places, keep, now, include_busy, running)
+        files = std.tasks.Task.join_ok(move asking)
+    }
+    if web { hold_open(mut plans, files, home, std.sys.Fs.resolve(home) ?? home) }
+    plans
+}
+
+pub fn clean_permit(home: str, places: Vec<Place>) -> Permit {
+    Permit.Caches {
+        roots: [std.path.join(home, p.path) for p in places if !p.web],
+        support: if place_named(places, "web") is .Some(_) { .Some(std.path.join(home, "Library/Application Support")) } else { .None },
+    }
+}
+
+pub fn bundle_of(app: str) -> str needs { std.sys.Process } {
+    ask("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-o", "-", "$app/Contents/Info.plist"]).trim()
+}
+
+/// Fails unless `app` is certainly not running.
+pub fn must_be_closed(app: str, name: str) needs { std.sys.Process } fails { UserError } {
+    let running = ask("/bin/ps", ["-axo", "comm="])
+    if running.is_empty() { fail fault("can't tell whether the app is running, so nothing was changed") }
+    if is_running(app, running) { fail fault("${terminal_safe(name)} is running. Quit it and try again.") }
+}
+
+/// What is safe now and was also on screen. Time may have passed since the user looked.
+pub fn still_agreed(fresh: Vec<Item>, shown: Vec<str>) -> Vec<Item> {
+    let seen: Set<str> = Set.new()
+    for path in shown { let _ = seen.insert(path.clone()) }
+    [Item { path: i.path.clone(), bytes: i.bytes } for i in fresh if seen.contains(i.path)]
+}
+
+/// Moves things and says how it went.
+fn carry_out(home: str, commands: str, deed: Deed) -> str needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UserError } {
+    let keep = load_keep(home)?
+    let done = try {
+        match deed {
+            .Clean { ids, shown } => {
+                let places = choose(known_places(), ids)?
+                let fresh: Vec<Item> = []
+                for plan in plans_now(home, places, keep, false) { for i in plan.items { fresh.push(Item { path: i.path.clone(), bytes: i.bytes }) } }
+                move_to_trash(home, batch_id(), "clean", still_agreed(fresh, shown), clean_permit(home, places), keep, false)?
+            }
+            .Leftovers { bundles, shown } => {
+                let fresh: Vec<Item> = []
+                for l in find_leftovers(home, installed_bundles(home)?, installed_commands(commands), keep, std.sys.Clock.wall().ns) {
+                    if bundles.contains(l.bundle) { for i in l.items { fresh.push(Item { path: i.path.clone(), bytes: i.bytes }) } }
+                }
+                let items = still_agreed(fresh, shown)
+                let permit = Permit.Exactly { paths: [i.path.clone() for i in items] }
+                move_to_trash(home, batch_id(), "leftovers", items, permit, keep, false)?
+            }
+            .Uninstall { plan } => {
+                must_be_closed(plan.app, plan.name)?
+                if bundle_of(plan.app) != plan.bundle { fail fault("${terminal_safe(plan.name)} changed since you looked, so nothing was moved") }
+                let fresh = plan_uninstall(home, plan.app, plan.bundle)?
+                let items = still_agreed(fresh.items, [i.path.clone() for i in plan.items])
+                let permit = Permit.Exactly { paths: [i.path.clone() for i in items] }
+                move_to_trash(home, batch_id(), "uninstall ${plan.name}", items, permit, keep, true)?
+            }
+            .Undo { id } => undo(home, id)?,
+        }
+    } catch {
+        UserError { message } => { fail UserError { message } }
+        TrashError.Io { path, reason } => { fail fault("${terminal_safe(path)}: $reason") }
+        TrashError.Journal { path } => { fail fault("can't read the history file ${terminal_safe(path)}") }
+    }
+    forget(home)
+    let verb = if deed is .Undo { .. } { "Put back" } else { "Moved to the Trash:" }
+    let text = "$verb ${items_text(done.count)}, ${human(done.bytes)}"
+    if !done.problems.is_empty() { text.push(". Skipped ${items_text(done.problems.len())}: ${done.problems[0].reason}") }
+    if done.count == 0 { fail UserError { message: if done.problems.is_empty() { "Nothing was moved: it is in use or already gone" } else { move text } } }
+    text
+}
+
+fn app_rows(home: str) -> Vec<AppRow> needs { Look, std.tasks.Tasks } {
+    let paths = apps_in("/Applications")
+    paths.append_move(apps_in(std.path.join(home, "Applications")))
+    let sizes = measure_all(paths)
+    let out = [AppRow { name: (std.path.file_name(paths[i]) ?? "").replace(".app", ""), path: paths[i].clone(), bytes: sizes[i].bytes() } for i in 0..paths.len()]
+    out.sort_by({ (a: AppRow, b: AppRow) -> std.Ordering => b.bytes.cmp(a.bytes) })
+    out
+}
+
+fn answer(home: str, commands: str, wanted: Ask) -> News needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { UserError } {
+    match wanted {
+        .Clean => News.Cleanable { plans: plans_now(home, [p.clone() for p in known_places() if !(p.cleanup is .Never)], load_keep(home)?, false) },
+        .Leftovers => News.LeftBehind { found: find_leftovers(home, installed_bundles(home)?, installed_commands(commands), load_keep(home)?, std.sys.Clock.wall().ns), now: std.sys.Clock.wall().ns },
+        .Apps => News.Installed { apps: app_rows(home) },
+        .PlanApp { path } => {
+            must_be_closed(path, (std.path.file_name(path) ?? "The app").replace(".app", ""))?
+            News.AppPlanned { plan: plan_uninstall(home, path, bundle_of(path))? }
+        }
+        .LastBatch => {
+            let ids = history(home)
+            if ids.is_empty() { fail fault("Nothing to undo") }
+            let batch = try { read_batch(home, ids[0])? } catch { _ => { fail fault("can't read the last history entry") } }
+            News.CanUndo { batch }
+        }
+        .Do { deed } => News.Done { text: carry_out(home, commands, deed)? },
+    }
+}
+
+/// Answers questions from the screen, one at a time, until `asks` closes.
+pub fn job_worker(home: str, commands: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { Meter, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let next = try asks.recv()
+        let .Ok(wanted) = move next else { break }
+        Meter.reset()
+        let said = try { answer(home, commands, wanted)? } catch { UserError { message } => News.Trouble { text: message } }
+        let _ = news.send(move said)
+        let _ = waker.wake()
+    }
+}
+
+/// Reports disk, memory and load every two seconds, and a beat in between, until `stop`.
+pub fn vitals_worker(stop: std.sync.Atomic<bool>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { Meter, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    while !stop.load(.Acquire) {
+        let _ = news.send(News.Vitals { status: read_status() })
+        let _ = waker.wake()
+        for _ in 0..8 {
+            if stop.load(.Acquire) { break }
+            std.sys.Clock.sleep(std.time.millis(250))
+            let _ = news.send(News.Beat { files: Meter.read().0 })
+            let _ = waker.wake()
+        }
+    }
+}

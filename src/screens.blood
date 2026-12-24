@@ -1,0 +1,300 @@
+/// Draws the full-screen app.
+namespace nectr
+
+fn quiet() -> tui.TextOptions { .{ foreground: ink(QUIET) } }
+fn plain() -> tui.TextOptions { .{ foreground: ink(TEXT) } }
+
+fn draw_header(a: App, mut v: tui.View<News>) {
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        v.text("  nectr   ", .{ foreground: ink(BRIGHT), bold: true })
+        for i in 0..TABS.len() {
+            let here = TABS[i] == a.tab
+            v.box_keyed("tab $i", tui.Box {}) { mut v =>
+                v.rich() { mut v =>
+                    v.span("${i + 1} ", .{ foreground: ink(if here { AMBER } else { QUIET }) })
+                    v.span(TABS[i].name(), .{ foreground: ink(if here { TEXT } else { QUIET }), bold: here, underline: here })
+                    v.span("    ", .{})
+                }
+            }
+            v.on_click(News.Open { tab: TABS[i] })
+        }
+    }
+}
+
+fn draw_footer(a: App, mut v: tui.View<News>) {
+    if !a.working.is_empty() {
+        v.text("  ${live_line(a.working, a.frame, 0, 0, 0, false)}${so_far(a)}", .{ foreground: ink(AMBER) })
+    } else if !a.notice.is_empty() {
+        v.text("  ${terminal_safe(a.notice)}", .{ foreground: if a.bad { ink(BRIGHT) } else { ink(TEXT) }, bold: true })
+    } else {
+        v.text("", quiet())
+    }
+    let keys: Vec<(str, str)> = match a.tab {
+        .Home => [("Enter", "clean"), ("u", "undo"), ("r", "refresh"), ("q", "quit")].to_vec(),
+        .Clean => [("Space", "tick"), ("Enter", "clean"), ("u", "undo"), ("r", "refresh"), ("q", "quit")].to_vec(),
+        .Files => [("Enter", "open"), ("Left", "back"), ("r", "refresh"), ("q", "quit")].to_vec(),
+        .Apps => [("Enter", "uninstall"), ("u", "undo"), ("r", "refresh"), ("q", "quit")].to_vec(),
+        .Leftovers => [("Space", "tick"), ("Enter", "move"), ("u", "undo"), ("r", "refresh"), ("q", "quit")].to_vec(),
+    }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1) }) { mut v =>
+        v.rich() { mut v =>
+            for (key, does) in keys {
+                v.span(" $key", .{ foreground: ink(AMBER), bold: true })
+                v.span(" $does ", .{ foreground: ink(QUIET) })
+            }
+        }
+    }
+}
+
+/// One line of any list: cursor, tick, size, level and name. The cursor is a mark as well as a
+/// colour, so it can be seen without colours.
+fn draw_line(mut v: tui.View<News>, row: u64, here: bool, tick: str, bytes: Option<u64>, largest: u64, name: str, note: str, width: u64) {
+    let bar: u64 = if width >= 70 { 14 } else { 0 }
+    let rest = if width > 16 + tick.str_width() + bar { width - 16 - tick.str_width() - bar } else { 1 }
+    let ground = if here { ink(PANEL) } else { ink(GROUND) }
+    v.box_keyed("row $row", tui.Box { width: .Fill, height: .fixed(1), background: ground }) { mut v =>
+        v.rich() { mut v =>
+            v.span(if here { "▌" } else { " " }, .{ foreground: ink(BRIGHT) })
+            v.span(tick, .{ foreground: ink(AMBER) })
+            v.span(cells_right(match bytes { .Some(n) => human(n), .None => "..." }, 10), .{ foreground: ink(TEXT), bold: here })
+            v.span("  ", .{})
+            if bar > 0 {
+                v.span(level(bytes ?? 0, largest, bar - 2), .{ foreground: if here { ink(BRIGHT) } else { ink(BLOOD) } })
+                v.span("  ", .{})
+            }
+            let named = std.num.min(name.str_width(), rest)
+            v.span(cells(name, named), .{ foreground: ink(TEXT), bold: here })
+            if !note.is_empty() && rest > named + 6 { v.span("  ${ui.tokens.fit(note, rest - named - 2, .Right)}", .{ foreground: ink(QUIET) }) }
+        }
+    }
+    v.on_click(News.Pick { row })
+}
+
+/// The rows that fit, keeping the cursor in view.
+pub fn window(at: u64, count: u64, room: u64) -> (u64, u64) {
+    if room == 0 { return (0, 0) }
+    let first = if at >= room { at - room + 1 } else { 0 }
+    (first, std.num.min(first + room, count))
+}
+
+/// The mosquito with a line of text under it, or only the text where there is no space.
+fn draw_scene(mut v: tui.View<News>, mood: Mood, bytes: u64, frame: u64, width: u64, room: u64, text: str) {
+    if width >= 40 && room >= 13 {
+        v.text("", quiet())
+        draw_mosquito(mut v, mood, bytes, frame)
+        v.text("", quiet())
+    }
+    v.text("  $text", quiet())
+}
+
+/// How far the work has got, once there is something to say.
+fn so_far(a: App) -> str { if a.files_read == 0 { "" } else { ", ${thousands(a.files_read)} files so far" } }
+
+fn draw_wait(a: App, mut v: tui.View<News>, width: u64, room: u64, text: str) { draw_scene(mut v, .Sipping, 0, a.frame, width, room, "$text${so_far(a)}") }
+
+/// The one number Home is about.
+fn draw_total(a: App, mut v: tui.View<News>) {
+    if a.plans is .None {
+        for _ in 0..3 { v.text("", quiet()) }
+        v.text("Having a taste...", .{ foreground: ink(BRIGHT), bold: true })
+        v.text("Measuring what can go${so_far(a)}", quiet())
+        return
+    }
+    let bytes = a.to_clean().1
+    if bytes == 0 {
+        for _ in 0..3 { v.text("", quiet()) }
+        v.text("All clean", .{ foreground: ink(BRIGHT), bold: true })
+        v.text("Nothing worth a sip", quiet())
+        return
+    }
+    v.text("", quiet())
+    v.text("", quiet())
+    let parts = human(bytes).split(" ")
+    let lines = big(parts[0])
+    for i in 0..lines.len() {
+        v.rich() { mut v =>
+            v.span(lines[i], .{ foreground: ink(BRIGHT) })
+            if i == 2 { v.span(parts[1], .{ foreground: ink(BRIGHT), bold: true }) }
+        }
+    }
+    v.text("", quiet())
+    v.text("ready to clean", plain())
+}
+
+fn draw_home(a: App, mut v: tui.View<News>, width: u64, room: u64) {
+    let bytes = a.to_clean().1
+    let mood = if a.plans is .None { Mood.Sipping } else if bytes == 0 { Mood.Asleep } else { Mood.Resting }
+    let art = width >= 66 && room >= 16
+    if art {
+        v.text("", quiet())
+        v.row(tui.Box { width: .Fill, height: .fixed(9) }) { mut v =>
+            draw_mosquito(mut v, mood, bytes, a.frame)
+            v.col(tui.Box { width: .Fill, padding: .x(3) }) { mut v => draw_total(a, mut v) }
+        }
+        v.text("", quiet())
+    } else {
+        v.text(if a.plans is .None { "  Measuring what can go..." } else if bytes == 0 { "  All clean" } else { "  ${human(bytes)} ready to clean" }, .{ foreground: ink(BRIGHT), bold: true })
+    }
+    v.text("", quiet())
+    if a.status is .Some(s) {
+        let tube: u64 = if width >= 66 { 32 } else if width > 40 { width - 36 } else { 4 }
+        let used = s.disk_total - std.num.min(s.disk_free, s.disk_total)
+        draw_tube(mut v, "Disk", used, s.disk_total, tube, "${human(s.disk_free)} free")
+        draw_tube(mut v, "Memory", s.memory_used, s.memory_total, tube, "${human(s.memory_total - std.num.min(s.memory_used, s.memory_total))} free")
+        v.rich() { mut v =>
+            v.span("  ${cells("Load", 8)}", .{ foreground: ink(QUIET) })
+            v.span(pulse(a.loads, s.cores * 100, tube), .{ foreground: ink(BLOOD) })
+            v.span("  ${one_decimal(s.load)} on ${s.cores} cores", .{ foreground: ink(TEXT) })
+        }
+    } else {
+        v.text("  Taking the pulse...", quiet())
+    }
+    // The biggest places, when there is space for more than the essentials.
+    let taken: u64 = if art { 15 } else { 5 }
+    if room < taken + 4 { return }
+    let .Some(plans) = a.plans else { return }
+    let ready = [p.clone() for p in plans if a.places.contains(p.place.id) && p.bytes() > 0]
+    ready.sort_by({ (x: PlacePlan, y: PlacePlan) -> std.Ordering => y.bytes().cmp(x.bytes()) })
+    v.text("", quiet())
+    for p in ready.view_of()[0..std.num.min(ready.len(), std.num.min(room - taken - 1, 5))] {
+        v.rich() { mut v =>
+            v.span(cells_right(human(p.bytes()), 10), .{ foreground: ink(TEXT) })
+            v.span("  ${ui.tokens.fit(p.place.label, if width > 14 { width - 14 } else { 1 }, .Right)}", .{ foreground: ink(QUIET) })
+        }
+    }
+}
+
+fn skipped(p: PlacePlan) -> str {
+    let parts: Vec<str> = []
+    if p.open > 0 { parts.push("${p.open} open") }
+    if p.busy > 0 { parts.push("${p.busy} in use") }
+    if p.kept > 0 { parts.push("${p.kept} kept") }
+    if p.blocked { parts.push("no access") }
+    if parts.is_empty() { p.place.note.clone() } else { "skipped ${std.text.join(parts, ", ")}; ${p.place.note}" }
+}
+
+fn draw_clean(a: App, mut v: tui.View<News>, width: u64, room: u64) {
+    let .Some(plans) = a.plans else {
+        draw_wait(a, mut v, width, room, "Measuring caches and checking which apps are open")
+        return
+    }
+    v.text("  ${human(a.to_clean().1)} ticked", .{ foreground: ink(BRIGHT), bold: true })
+    let largest: u64 = 0
+    for p in plans { largest = std.num.max(largest, p.bytes()) }
+    let (first, last) = window(a.at, plans.len(), if room > 1 { room - 1 } else { 0 })
+    for i in first..last {
+        let p = plans[i]
+        let tick = if p.bytes() == 0 { "  " } else if a.places.contains(p.place.id) { "● " } else { "○ " }
+        draw_line(mut v, i, i == a.at, tick, .Some(p.bytes()), largest, p.place.label, skipped(p), width)
+    }
+    // What is inside the place under the cursor, with whatever space is left.
+    if a.at >= plans.len() || room < plans.len() + 5 { return }
+    let p = plans[a.at]
+    let space = room - plans.len() - 3
+    v.text("", quiet())
+    v.text("  In ${p.place.label}", .{ foreground: ink(AMBER) })
+    let shown = std.num.min(p.items.len(), if p.items.len() > space { space - 1 } else { space })
+    let root = "/${p.place.path}/"
+    for i in p.items.view_of()[0..shown] {
+        let from = i.path.find(root) ?? 0
+        let name = if i.path.contains(root) { i.path[from + root.len()..i.path.len()].clone() } else { i.path.clone() }
+        v.rich() { mut v =>
+            v.span(cells_right(human(i.bytes), 15), .{ foreground: ink(TEXT) })
+            v.span("  ${cells(terminal_safe(name), if width > 20 { width - 20 } else { 1 })}", .{ foreground: ink(QUIET) })
+        }
+    }
+    if p.items.len() > shown { v.text("${cells_right("", 15)}  and ${p.items.len() - shown} more", quiet()) }
+    if p.items.is_empty() { v.text("  Nothing to clean here", quiet()) }
+}
+
+fn draw_files(a: App, mut v: tui.View<News>, width: u64, room: u64) {
+    let b = a.files
+    let total: u64 = 0
+    let largest: u64 = 0
+    for r in b.rows {
+        total = total + (r.bytes ?? 0)
+        largest = std.num.max(largest, r.bytes ?? 0)
+    }
+    let state = if b.failed { "macOS denied access" } else if b.working { "${human(total)} so far" } else { human(total) }
+    v.rich() { mut v =>
+        v.span("  $state", .{ foreground: ink(BRIGHT), bold: true })
+        v.span("  ${cells(terminal_safe(b.path), if width > 26 { width - 26 } else { 1 })}", .{ foreground: ink(QUIET) })
+    }
+    let (first, last) = window(b.at, b.rows.len(), if room > 1 { room - 1 } else { 0 })
+    for i in first..last {
+        let r = b.rows[i]
+        draw_line(mut v, i, i == b.at, "", r.bytes, largest, "${terminal_safe(r.name)}${if r.folder { "/" } else { "" }}", "", width)
+    }
+}
+
+fn draw_apps(a: App, mut v: tui.View<News>, width: u64, room: u64) {
+    let .Some(apps) = a.apps else {
+        draw_wait(a, mut v, width, room, "Weighing your apps")
+        return
+    }
+    let total: u64 = 0
+    for x in apps { total = total + x.bytes }
+    v.text("  ${apps.len()} apps, ${human(total)}", .{ foreground: ink(BRIGHT), bold: true })
+    let largest = if apps.is_empty() { 0 } else { apps[0].bytes }
+    let (first, last) = window(a.at, apps.len(), if room > 1 { room - 1 } else { 0 })
+    for i in first..last { draw_line(mut v, i, i == a.at, "", .Some(apps[i].bytes), largest, terminal_safe(apps[i].name), "", width) }
+}
+
+fn draw_leftovers(a: App, mut v: tui.View<News>, width: u64, room: u64) {
+    let .Some(found) = a.left else {
+        draw_wait(a, mut v, width, room, "Looking for files of apps that are gone")
+        return
+    }
+    if found.is_empty() {
+        draw_scene(mut v, .Asleep, 0, 0, width, room, "No leftovers. Nothing to do here.")
+        return
+    }
+    v.text("  ${human(a.to_leave().1)} ticked. These may hold data an app saved.", .{ foreground: ink(BRIGHT), bold: true })
+    let (first, last) = window(a.at, found.len(), if room > 1 { room - 1 } else { 0 })
+    for i in first..last {
+        let l = found[i]
+        let days = if l.newest > 0 { "unused for ${(a.left_now - l.newest) / 86400000000000} days" } else { "" }
+        draw_line(mut v, i, i == a.at, if a.bundles.contains(l.bundle) { "● " } else { "○ " }, .Some(l.bytes()), found[0].bytes(), terminal_safe(l.bundle), days, width)
+    }
+}
+
+fn draw_dialog(d: Dialog, mut v: tui.View<News>, width: u64, height: u64) {
+    let wide = std.num.min(if width > 4 { width - 4 } else { width }, 76)
+    let inner = if wide > 6 { wide - 6 } else { 1 }
+    let room = if height > 10 { height - 9 } else { 1 }
+    v.overlay("dialog", tui.Overlay { width: .fixed(wide.to_u16()), background: ink(PANEL), border: .Rounded, border_color: ink(BLOOD), padding: .all(1) }) { mut v =>
+        v.text(cells(d.title, inner), .{ foreground: ink(TEXT), bold: true })
+        v.text("", quiet())
+        for line in d.lines.view_of()[0..std.num.min(d.lines.len(), room)] { v.text(cells(line, inner), quiet()) }
+        if d.lines.len() > room { v.text("and ${d.lines.len() - room} more", quiet()) }
+        v.text("", quiet())
+        v.rich() { mut v =>
+            v.span("y", .{ foreground: ink(AMBER), bold: true })
+            v.span(" ${d.agree}    ", .{ foreground: ink(TEXT) })
+            v.span("n", .{ foreground: ink(AMBER), bold: true })
+            v.span(" Cancel", .{ foreground: ink(TEXT) })
+        }
+    }
+}
+
+pub fn draw_app(a: App, mut v: tui.View<News>) {
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    // The header, the message line and the keys take three rows, and a blank one follows the header.
+    let room = if height > 4 { height - 4 } else { 1 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: ink(GROUND) }) { mut v =>
+        draw_header(a, mut v)
+        v.text("", quiet())
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            match a.tab {
+                .Home => draw_home(a, mut v, width, room),
+                .Clean => draw_clean(a, mut v, width, room),
+                .Files => draw_files(a, mut v, width, room),
+                .Apps => draw_apps(a, mut v, width, room),
+                .Leftovers => draw_leftovers(a, mut v, width, room),
+            }
+        }
+        draw_footer(a, mut v)
+    }
+    if a.dialog is .Some(d) { draw_dialog(d, mut v, width, height) }
+}
