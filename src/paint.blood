@@ -6,6 +6,8 @@ pub const PANEL: u32 = 0x210b11
 pub const EDGE: u32 = 0x6b2430
 pub const TEXT: u32 = 0xf4e6e2
 pub const QUIET: u32 = 0xb8908f
+/// The mosquito's body, between the two text colours.
+pub const SKIN: u32 = 0xe0bdb8
 pub const DEEP: u32 = 0x7d1022
 pub const BLOOD: u32 = 0xc91f37
 pub const BRIGHT: u32 = 0xff5c61
@@ -58,33 +60,11 @@ pub fn pulse(values: Vec<u64>, full: u64, width: u64) -> str {
     out
 }
 
-/// One row of a glass vial `height` rows tall, counted from the top: what is inside it.
-pub fn vial_row(part: u64, whole: u64, height: u64, row: u64, width: u64) -> str {
-    let marks: Vec<str> = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-    let filled = steps(part, whole, height * 8)
-    let below = (height - 1 - row) * 8
-    let here = if filled <= below { 0 } else { std.num.min(filled - below, 8) }
-    let out = ""
-    for _ in 0..width { out.push(marks[here]) }
-    out
-}
-
-/// Draws a vial with its name underneath. The liquid is brightest at the surface.
-pub fn draw_vial(mut v: tui.View<News>, name: str, part: u64, whole: u64, height: u64) {
-    let glass: tui.Style = .{ foreground: ink(QUIET) }
-    v.col(tui.Box { width: .fixed(13) }) { mut v =>
-        v.text("  ╷       ╷", .{ foreground: ink(QUIET) })
-        let surface = height - std.num.min((steps(part, whole, height * 8) + 7) / 8, height)
-        for row in 0..height {
-            let depth = if row > surface { row - surface } else { 0 }
-            let tone = if depth == 0 { BRIGHT } else if depth * 2 < height { BLOOD } else { DEEP }
-            v.rich() { mut v =>
-                v.span("  │", glass)
-                v.span(vial_row(part, whole, height, row, 7), .{ foreground: ink(tone) })
-                v.span("│", glass)
-            }
-        }
-        v.text("  ╰───────╯", .{ foreground: ink(QUIET) })
-        v.text("  ${cells("$name ${steps(part, whole, 100)}%", 11)}", .{ foreground: ink(TEXT), bold: true })
+/// A tube that is `part` of `whole` full.
+pub fn draw_tube(mut v: tui.View<News>, name: str, part: u64, whole: u64, width: u64, note: str) {
+    v.rich() { mut v =>
+        v.span("  ${cells(name, 8)}", .{ foreground: ink(QUIET) })
+        v.span(level(part, whole, width), .{ foreground: ink(BLOOD), background: ink(PANEL) })
+        v.span("  $note", .{ foreground: ink(TEXT) })
     }
 }

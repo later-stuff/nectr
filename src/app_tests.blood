@@ -89,7 +89,7 @@ test "only what was shown and is still safe moves" {
     assert agreed[0].path == "/a"
 }
 
-test "levels, pulses and vials fill in proportion" {
+test "levels and pulses fill in proportion" {
     assert level(0, 10, 4) == "    "
     assert level(5, 10, 4) == "██  "
     assert level(10, 10, 4) == "████"
@@ -97,8 +97,6 @@ test "levels, pulses and vials fill in proportion" {
     assert level(5, 0, 4) == "    "
     assert pulse([0, 50, 100, 900], 100, 6) == "▁▁▁▅██"
     assert pulse([1, 2, 100], 100, 1) == "█"
-    assert vial_row(50, 100, 4, 1, 2) == "  "
-    assert vial_row(50, 100, 4, 2, 2) == "██"
 }
 
 test "text is cut and padded by cells, not bytes" {
@@ -140,10 +138,10 @@ test "the screens say what they should" {
     let a = full_app()
     let screen = tui.TestApp.new<News>(100, 30)
     screen.draw { mut v => draw_app(a, mut v) }
-    for text in ["nectr", "Disk 75%", "3.0 kB ready to clean", "Load 4.0 on 8 cores", "q quit"] { assert screen.contains(text) }
+    for text in ["nectr", "250 B free", "kB", "ready to clean", "4.0 on 8 cores", "q quit"] { assert screen.contains(text) }
     let _ = a.open(.Clean)
     screen.draw { mut v => draw_app(a, mut v) }
-    for text in ["[x]", "[ ]", "App caches", "In App caches"] { assert screen.contains(text) }
+    for text in ["●", "○", "App caches", "In App caches"] { assert screen.contains(text) }
     let _ = press(mut a, terminal.KEY_ENTER)
     screen.draw { mut v => draw_app(a, mut v) }
     for text in ["Clean 3.0 kB?", "y Move to Trash", "n Cancel"] { assert screen.contains(text) }
@@ -156,4 +154,40 @@ test "keys do nothing to a list that isn't there yet" {
         for key in [terminal.KEY_ENTER, 32u32, terminal.KEY_DOWN, 114u32] { assert press(mut a, key) is .Nothing }
         assert a.notice.is_empty()
     }
+}
+
+test "the mosquito keeps its shape in every mood and picture" {
+    for mood in [Mood.Sipping, Mood.Resting, Mood.Asleep] {
+        for frame in 0..24 {
+            let art = mosquito(mood, 5000000000, frame)
+            assert art.len() == 9
+            for line in art { assert "${line.before}${line.full}${line.empty}${line.after}".str_width() <= 32 }
+        }
+    }
+    // Still when resting, whatever the frame.
+    assert mosquito(.Resting, 1, 0)[0].before == mosquito(.Resting, 1, 1)[0].before
+    assert mosquito(.Sipping, 1, 0)[0].before != mosquito(.Sipping, 1, 1)[0].before
+}
+
+test "the belly shows how much there is" {
+    assert belly_level(.Asleep, 0, 5) == 0
+    assert belly_level(.Resting, 1, 5) == 1
+    assert belly_level(.Resting, FULL / 2, 5) == (BELLY + 1) / 2
+    assert belly_level(.Resting, FULL * 9, 5) == BELLY
+    for line in mosquito(.Resting, FULL, 0) { assert line.empty.is_empty() }
+    for line in mosquito(.Asleep, 0, 0) { assert line.full.is_empty() }
+}
+
+test "big digits line up" {
+    let lines = big("1234567890.")
+    assert lines[0].str_width() == lines[1].str_width()
+    assert lines[1].str_width() == lines[2].str_width()
+    assert big("8")[0] == "█▀█ "
+}
+
+test "a settled screen isn't drawn again and again" {
+    let a = full_app()
+    assert a.hear(News.Beat) is .Nothing
+    let fresh = App.new("/h")
+    assert fresh.hear(News.Beat) is .Redraw
 }

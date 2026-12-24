@@ -1,0 +1,108 @@
+/// The nectr mosquito. Real ones live on nectar and blood, and so does this one.
+namespace nectr
+
+/// What the mosquito is up to.
+@derive(Copy, Eq)
+pub enum Mood { Sipping, Resting, Asleep }
+
+/// A belly this full is as round as it gets.
+const FULL: u64 = 20000000000
+/// The first column of the belly, and how many it spans.
+const BELLY_AT: u64 = 15
+const BELLY: u64 = 15
+
+/// The picture as braille dots: what comes before the belly, the belly, and what comes after.
+/// Made by scripts/draw-mosquito.py; change the shapes there.
+const WINGS_UP: [(str, str, str); 9] = [
+    ("             ⢠⠊⠉⣝⣀⠤⠤⠒⠒⠒⠒⠒⣲", "", ""),
+    ("    ⠑⠦⡀     ⢀⡧⠒⡹⠁   ⢀⣀⠤⠔⠊", "", ""),
+    ("  ⠉⠑⠒⢄⠹⡄ ⣠⣴⣶⣿⣶⣾⡒⠒⠒⠊⠉⠁", "", ""),
+    ("      ⣱⠽⣤⣿⣿⣿⣿⣿⣿⣧", "⣶⣶⣶⣶⣶⣤⣄⣀", ""),
+    ("     ⠐⣿⣤⣿⡿⢿⣿⣿⣿⡿", "⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣤⡀", ""),
+    ("    ⢀⠞⠈⢙⡭⠚⠁ ⢹ ⠈⢦⠉", "⠻⣿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡄", ""),
+    ("   ⡠⠋ ⢠⠃    ⡇   ⠱⡄⠈⠳⣄ ", "⠈⠉⠉⠉⠉⠉", ""),
+    (" ⢀⡜⠁  ⡜    ⡼⠁    ⠈⢆  ⠑⢄", "", ""),
+    (" ⠊   ⢠⠃   ⡼⠁      ⠘⡄   ⠉⠒⠢⠄", "", ""),
+]
+const WINGS_DOWN: [(str, str, str); 9] = [
+    ("                ⢀⣀⡠⠤⠤⠤⠒⠒⠢⢤", "", ""),
+    ("    ⠑⠦⡀       ⠰⣭⣁⣤⡤⠤⠤⠤⠶⣒⣉⣁", "", ""),
+    ("  ⠉⠑⠒⢄⠹⡄ ⣠⣴⣶⣷⣶⣤⡓⠤⢄⣀⣀⡀     ⢉⣑⡆", "", ""),
+    ("      ⣱⠽⣤⣿⣿⣿⣿⣿⣿⣧", "⣶⣶⣶⣶⣾⣭⣍", "⣉⠉⠉⠁"),
+    ("     ⠐⣿⣤⣿⡿⢿⣿⣿⣿⡿", "⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣤⡀", ""),
+    ("    ⢀⠞⠈⢙⡭⠚⠁ ⢹ ⠈⢦⠉", "⠻⣿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡄", ""),
+    ("   ⡠⠋ ⢠⠃    ⡇   ⠱⡄⠈⠳⣄ ", "⠈⠉⠉⠉⠉⠉", ""),
+    (" ⢀⡜⠁  ⡜    ⡼⠁    ⠈⢆  ⠑⢄", "", ""),
+    (" ⠊   ⢠⠃   ⡼⠁      ⠘⡄   ⠉⠒⠢⠄", "", ""),
+]
+
+/// One line of the picture. The belly has its own colour, up to where it is full.
+pub struct ArtLine { pub before: str, pub full: str, pub empty: str, pub after: str }
+
+/// How many columns of the belly are full.
+pub fn belly_level(mood: Mood, bytes: u64, frame: u64) -> u64 {
+    match mood {
+        // The size isn't known yet, so it simply fills up again and again.
+        .Sipping => frame % (BELLY + 1),
+        .Resting => std.num.max(steps(std.num.min(bytes, FULL), FULL, BELLY), 1),
+        .Asleep => 0,
+    }
+}
+
+/// The picture. Wings beat with `frame` only while sipping.
+pub fn mosquito(mood: Mood, bytes: u64, frame: u64) -> Vec<ArtLine> {
+    let picture = if mood is .Sipping && frame % 2 == 1 { WINGS_DOWN } else { WINGS_UP }
+    let until = BELLY_AT + belly_level(mood, bytes, frame)
+    let out: Vec<ArtLine> = []
+    for i in 0..picture.len() {
+        let (before, belly, after) = picture[i]
+        let line = ArtLine { before: before.clone(), full: "", empty: "", after: after.clone() }
+        let at = before.str_width()
+        for c in belly.chars() {
+            let dot = std.text.from_scalar(c)
+            if at < until { line.full.push(dot) } else { line.empty.push(dot) }
+            at = at + 1
+        }
+        if i == 0 && mood is .Asleep { line.after.push("  z z") }
+        out.push(line)
+    }
+    out
+}
+
+pub fn draw_mosquito(mut v: tui.View<News>, mood: Mood, bytes: u64, frame: u64) {
+    v.col(tui.Box { width: .fixed(36), padding: .x(2) }) { mut v =>
+        for line in mosquito(mood, bytes, frame) {
+            v.rich() { mut v =>
+                v.span(line.before, .{ foreground: ink(SKIN) })
+                v.span(line.full, .{ foreground: ink(BLOOD) })
+                v.span(line.empty, .{ foreground: ink(EDGE) })
+                v.span(line.after, .{ foreground: ink(SKIN) })
+            }
+        }
+    }
+}
+
+/// The digits of a size in three lines, for the one number that matters.
+pub fn big(text: str) -> Vec<str> {
+    let out: Vec<str> = ["", "", ""]
+    for c in text.chars() {
+        let glyph: (str, str, str) = match c {
+            '0' => ("█▀█", "█ █", "▀▀▀"),
+            '1' => ("▀█ ", " █ ", "▀▀▀"),
+            '2' => ("▀▀█", "█▀▀", "▀▀▀"),
+            '3' => ("▀▀█", " ▀█", "▀▀▀"),
+            '4' => ("█ █", "▀▀█", "  ▀"),
+            '5' => ("█▀▀", "▀▀█", "▀▀▀"),
+            '6' => ("█▀▀", "█▀█", "▀▀▀"),
+            '7' => ("▀▀█", "  █", "  ▀"),
+            '8' => ("█▀█", "█▀█", "▀▀▀"),
+            '9' => ("█▀█", "▀▀█", "▀▀▀"),
+            '.' => (" ", " ", "▀"),
+            _ => ("", "", ""),
+        }
+        out[0].push("${glyph.0} ")
+        out[1].push("${glyph.1} ")
+        out[2].push("${glyph.2} ")
+    }
+    out
+}

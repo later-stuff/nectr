@@ -5,4 +5,4 @@ nectr is a macOS command-line tool written in Blood. Source and tests are in `sr
 - Never try `--apply` on a real home folder. Set `HOME` to an empty temporary folder, as `scripts/smoke.sh` does.
 - Rules for what to clean are written from how macOS and apps store files. Don't copy them from other cleaners.
 - A change to the program needs a changeset: `pnpm changeset`.
-- The full-screen app is `src/app.blood` (state and keys), `src/screens.blood` (drawing), `src/paint.blood` (colours and shapes) and `src/jobs.blood` (work in the background). Drawing never touches the disk. A move needs a `Dialog` and the `y` key, and `carry_out` plans again before moving.
+- The full-screen app is `src/app.blood` (state and keys), `src/screens.blood` (drawing), `src/paint.blood` (colours and shapes), `src/mosquito.blood` (the mascot, made by `scripts/draw-mosquito.py`) and `src/jobs.blood` (work in the background). Drawing never touches the disk. A move needs a `Dialog` and the `y` key, and `carry_out` plans again before moving.

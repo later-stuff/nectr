@@ -34,6 +34,8 @@ pub struct App {
     pub dialog: Option<Dialog> = .None
     /// What is being done right now; no other change can start meanwhile.
     pub working: str = ""
+    /// Counts the pictures drawn while waiting.
+    pub frame: u64 = 0
     pub notice: str = ""
     pub bad: bool = false
 }
@@ -112,12 +114,28 @@ pub fn App.open(mut a: App, tab: Tab) -> Next {
     }
 }
 
+/// Whether the user is waiting for something on this tab.
+pub fn App.waiting(a: App) -> bool {
+    if !a.working.is_empty() { return true }
+    match a.tab {
+        .Home | .Clean => a.plans is .None,
+        .Apps => a.apps is .None,
+        .Leftovers => a.left is .None,
+        .Files => false,
+    }
+}
+
 pub fn App.hear(mut a: App, news: News) -> Next {
     match news {
         .Vitals { status } => {
             a.loads.push((status.load * 100.0).to_u64())
             if a.loads.len() > 240 { a.loads = a.loads.slice(120, a.loads.len()) }
             a.status = .Some(status.clone())
+        }
+        .Beat => {
+            // Nothing moves on a screen that has settled.
+            if !a.waiting() { return .Nothing }
+            a.frame = a.frame + 1
         }
         .Cleanable { plans } => {
             // Ticked by default only when it is safe by default.

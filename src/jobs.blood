@@ -138,14 +138,16 @@ pub fn job_worker(home: str, commands: str, asks: std.sync.Channel<Ask>, news: s
     }
 }
 
-/// Reports disk, memory and load every two seconds until `stop`.
+/// Reports disk, memory and load every two seconds, and a beat in between, until `stop`.
 pub fn vitals_worker(stop: std.sync.Atomic<bool>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
     while !stop.load(.Acquire) {
         let _ = news.send(News.Vitals { status: read_status() })
         let _ = waker.wake()
-        for _ in 0..20 {
+        for _ in 0..8 {
             if stop.load(.Acquire) { break }
-            std.sys.Clock.sleep(std.time.millis(100))
+            std.sys.Clock.sleep(std.time.millis(250))
+            let _ = news.send(News.Beat)
+            let _ = waker.wake()
         }
     }
 }
