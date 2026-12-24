@@ -1,6 +1,6 @@
 namespace nectr
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 /// See what fills your Mac, clear caches safely, and remove apps with their files.
 @derive(cli.Command)
