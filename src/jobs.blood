@@ -128,10 +128,11 @@ fn answer(home: str, commands: str, wanted: Ask) -> News needs { Look, std.tasks
 }
 
 /// Answers questions from the screen, one at a time, until `asks` closes.
-pub fn job_worker(home: str, commands: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+pub fn job_worker(home: str, commands: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { Meter, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
     loop {
         let next = try asks.recv()
         let .Ok(wanted) = move next else { break }
+        Meter.reset()
         let said = try { answer(home, commands, wanted)? } catch { UserError { message } => News.Trouble { text: message } }
         let _ = news.send(move said)
         let _ = waker.wake()
@@ -139,14 +140,14 @@ pub fn job_worker(home: str, commands: str, asks: std.sync.Channel<Ask>, news: s
 }
 
 /// Reports disk, memory and load every two seconds, and a beat in between, until `stop`.
-pub fn vitals_worker(stop: std.sync.Atomic<bool>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+pub fn vitals_worker(stop: std.sync.Atomic<bool>, news: std.sync.Channel<News>, waker: terminal.Waker) needs { Meter, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
     while !stop.load(.Acquire) {
         let _ = news.send(News.Vitals { status: read_status() })
         let _ = waker.wake()
         for _ in 0..8 {
             if stop.load(.Acquire) { break }
             std.sys.Clock.sleep(std.time.millis(250))
-            let _ = news.send(News.Beat)
+            let _ = news.send(News.Beat { files: Meter.read().0 })
             let _ = waker.wake()
         }
     }

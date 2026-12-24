@@ -36,6 +36,8 @@ pub struct App {
     pub working: str = ""
     /// Counts the pictures drawn while waiting.
     pub frame: u64 = 0
+    /// Files read since the last thing was asked for.
+    pub files_read: u64 = 0
     pub notice: str = ""
     pub bad: bool = false
 }
@@ -132,10 +134,11 @@ pub fn App.hear(mut a: App, news: News) -> Next {
             if a.loads.len() > 240 { a.loads = a.loads.slice(120, a.loads.len()) }
             a.status = .Some(status.clone())
         }
-        .Beat => {
+        .Beat { files } => {
             // Nothing moves on a screen that has settled.
             if !a.waiting() { return .Nothing }
             a.frame = a.frame + 1
+            a.files_read = files
         }
         .Cleanable { plans } => {
             // Ticked by default only when it is safe by default.
@@ -337,7 +340,7 @@ pub fn App.key(mut a: App, ev: terminal.Event) -> Next {
 }
 
 /// Opens the full-screen app on `tab`, with the Files tab at `start`.
-pub fn open_app(home: str, tab: Tab, start: str) -> u8 needs { Look, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+pub fn open_app(home: str, tab: Tab, start: str) -> u8 needs { Meter, Look, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
     let config = tui.RunConfig { title: "nectr" }
     let rt = tui.Runtime.new<News>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()

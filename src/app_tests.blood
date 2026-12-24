@@ -187,7 +187,38 @@ test "big digits line up" {
 
 test "a settled screen isn't drawn again and again" {
     let a = full_app()
-    assert a.hear(News.Beat) is .Nothing
+    assert a.hear(News.Beat { files: 1234 }) is .Nothing
     let fresh = App.new("/h")
-    assert fresh.hear(News.Beat) is .Redraw
+    assert fresh.hear(News.Beat { files: 1234 }) is .Redraw
 }
+
+test "the live line says what is happening and how far it is" {
+    assert thousands(0) == "0"
+    assert thousands(999) == "999"
+    assert thousands(1234567) == "1,234,567"
+    assert live_line("Measuring", 0, 1200, 5000, 3, false) == "⠋ Measuring  5.0 kB in 1,200 files  3s"
+    assert live_line("Measuring", 0, 0, 0, 0, false) == "⠋ Measuring"
+}
+
+test "the counter sees every file once and leaves the answers alone" {
+    provide { std.sys.MemFs, Look.Disk, Look.Counted, Meter.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/r/a/b")?
+        std.sys.write_text("/r/one", "123")?
+        std.sys.write_text("/r/a/b/two", "45")?
+        assert measure("/r").bytes() == 5
+        assert Meter.read() == (2, 5)
+        Meter.reset()
+        assert Meter.read() == (0, 0)
+    }
+}
+
+test "work gives its answer or its failure, and stays quiet without a terminal" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, Meter.Live, std.tasks.PoolTasks } {
+        assert while_live("Working") { => 7u64 } == 7
+        let refused = while_live("Working") { => try refuse_it() }
+        assert refused is .Err(_)
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+fn refuse_it() -> u64 fails { UserError } { fail fault("no") }

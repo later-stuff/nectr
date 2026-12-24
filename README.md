@@ -23,6 +23,8 @@ nectr status --watch        # disk, memory, battery, busiest programs
 nectr keep ~/.cache/models  # never move this path
 ```
 
+In a terminal, slow commands show a live line with what has been measured so far. It goes to standard error and disappears when the command is done, so piped and `--json` output is clean. Set `NO_COLOR` to show it without colour.
+
 ## Safety
 
 - `clean` and `uninstall` only preview unless you add `--apply`, and then they ask first.

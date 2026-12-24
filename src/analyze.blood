@@ -13,7 +13,7 @@ pub enum News {
     Failed { turn: u64 },
     Vitals { status: Status },
     /// Time for the next picture, if anything is moving.
-    Beat,
+    Beat { files: u64 },
     Cleanable { plans: Vec<PlacePlan> },
     LeftBehind { found: Vec<Leftover>, now: i64 },
     Installed { apps: Vec<AppRow> },

@@ -23,7 +23,7 @@ fn draw_header(a: App, mut v: tui.View<News>) {
 
 fn draw_footer(a: App, mut v: tui.View<News>) {
     if !a.working.is_empty() {
-        v.text("  ${a.working}...", .{ foreground: ink(AMBER) })
+        v.text("  ${live_line(a.working, a.frame, 0, 0, 0, false)}${so_far(a)}", .{ foreground: ink(AMBER) })
     } else if !a.notice.is_empty() {
         v.text("  ${terminal_safe(a.notice)}", .{ foreground: if a.bad { ink(BRIGHT) } else { ink(TEXT) }, bold: true })
     } else {
@@ -87,14 +87,17 @@ fn draw_scene(mut v: tui.View<News>, mood: Mood, bytes: u64, frame: u64, width: 
     v.text("  $text", quiet())
 }
 
-fn draw_wait(a: App, mut v: tui.View<News>, width: u64, room: u64, text: str) { draw_scene(mut v, .Sipping, 0, a.frame, width, room, text) }
+/// How far the work has got, once there is something to say.
+fn so_far(a: App) -> str { if a.files_read == 0 { "" } else { ", ${thousands(a.files_read)} files so far" } }
+
+fn draw_wait(a: App, mut v: tui.View<News>, width: u64, room: u64, text: str) { draw_scene(mut v, .Sipping, 0, a.frame, width, room, "$text${so_far(a)}") }
 
 /// The one number Home is about.
 fn draw_total(a: App, mut v: tui.View<News>) {
     if a.plans is .None {
         for _ in 0..3 { v.text("", quiet()) }
         v.text("Having a taste...", .{ foreground: ink(BRIGHT), bold: true })
-        v.text("Measuring what can go", quiet())
+        v.text("Measuring what can go${so_far(a)}", quiet())
         return
     }
     let bytes = a.to_clean().1

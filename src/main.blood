@@ -123,10 +123,10 @@ pub struct Consent { pub apply: bool, pub yes: bool }
 @derive(Copy)
 pub struct CleanView { pub all: bool, pub include_busy: bool }
 
-pub fn run_clean(home: str, ids: Vec<str>, consent: Consent, show: CleanView) -> u8 needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+pub fn run_clean(home: str, ids: Vec<str>, consent: Consent, show: CleanView) -> u8 needs { Meter, std.sys.Env, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
     let chosen = choose(known_places(), ids)?
     let keep = load_keep(home)?
-    let plans = plans_now(home, chosen, keep, show.include_busy)
+    let plans = while_live("Measuring caches") { => plans_now(home, chosen, keep, show.include_busy) }
     say(render_plan(home, plans, show.all))
     let items: Vec<Item> = []
     for p in plans { for item in p.items { items.push(Item { path: item.path.clone(), bytes: item.bytes }) } }
@@ -143,18 +143,20 @@ pub fn run_clean(home: str, ids: Vec<str>, consent: Consent, show: CleanView) ->
         return 0
     }
     let permit = clean_permit(home, chosen)
-    let done = try { move_to_trash(home, batch_id(), "clean", items, permit, keep, false)? } catch { e => { fail trash_fault(e) } }
+    let tried = while_live("Moving ${items_text(items.len())} to the Trash") { => try move_to_trash(home, batch_id(), "clean", items, permit, keep, false) }
+    let done = match move tried { .Ok(x) => x, .Err(e) => fail trash_fault(e) }
     forget(home)
     let code = show_result("Moved", done)
     if done.count > 0 { say(trash_hint()) }
     code
 }
 
-pub fn run_uninstall(home: str, name: str, consent: Consent) -> u8 needs { Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+pub fn run_uninstall(home: str, name: str, consent: Consent) -> u8 needs { Meter, std.sys.Env, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
     let app = find_app(home, name)?
     let keep = load_keep(home)?
     let bundle = bundle_of(app)
-    let plan = plan_uninstall(home, app, bundle)?
+    let tried = while_live("Weighing the app") { => try plan_uninstall(home, app, bundle) }
+    let plan = match move tried { .Ok(x) => x, .Err(e) => fail e }
     let total: u64 = 0
     say("${terminal_safe(plan.name)} (${plan.bundle})\n")
     for item in plan.items {
@@ -177,7 +179,8 @@ pub fn run_uninstall(home: str, name: str, consent: Consent) -> u8 needs { Look,
         return 0
     }
     let permit = Permit.Exactly { paths: [item.path.clone() for item in plan.items] }
-    let done = try { move_to_trash(home, batch_id(), "uninstall ${plan.name}", plan.items, permit, keep, true)? } catch { e => { fail trash_fault(e) } }
+    let tried = while_live("Moving ${items_text(plan.items.len())} to the Trash") { => try move_to_trash(home, batch_id(), "uninstall ${plan.name}", plan.items, permit, keep, true) }
+    let done = match move tried { .Ok(x) => x, .Err(e) => fail trash_fault(e) }
     forget(home)
     let code = show_result("Moved", done)
     if done.count > 0 { say(trash_hint()) } else { say("The app couldn't be moved, so its files were left alone. Try removing it in Finder.\n") }
@@ -185,11 +188,13 @@ pub fn run_uninstall(home: str, name: str, consent: Consent) -> u8 needs { Look,
 }
 
 /// Leftovers can hold the only copy of someone's data, so moving them always takes a name.
-pub fn run_leftovers(home: str, ids: Vec<str>, consent: Consent, all: bool) -> u8 needs { std.sys.Env, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
+pub fn run_leftovers(home: str, ids: Vec<str>, consent: Consent, all: bool) -> u8 needs { Meter, std.sys.Env, Look, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { UserError } {
     if consent.apply && ids.is_empty() { fail fault("name what to move, such as: nectr leftovers com.example.app --apply") }
     let keep = load_keep(home)?
     let now = std.sys.Clock.wall().ns
-    let found = find_leftovers(home, installed_bundles(home)?, installed_commands(std.sys.Env.var("PATH") ?? ""), keep, now)
+    let commands = std.sys.Env.var("PATH") ?? ""
+    let tried = while_live("Looking for leftovers") { => try { find_leftovers(home, installed_bundles(home)?, installed_commands(commands), keep, now) } }
+    let found = match move tried { .Ok(x) => x, .Err(e) => fail e }
     for id in ids {
         let known = false
         for l in found { if l.bundle == id { known = true } }
@@ -213,14 +218,15 @@ pub fn run_leftovers(home: str, ids: Vec<str>, consent: Consent, all: bool) -> u
         return 0
     }
     let permit = Permit.Exactly { paths: [item.path.clone() for item in items] }
-    let done = try { move_to_trash(home, batch_id(), "leftovers", items, permit, keep, false)? } catch { e => { fail trash_fault(e) } }
+    let tried = while_live("Moving ${items_text(items.len())} to the Trash") { => try move_to_trash(home, batch_id(), "leftovers", items, permit, keep, false) }
+    let done = match move tried { .Ok(x) => x, .Err(e) => fail trash_fault(e) }
     forget(home)
     let code = show_result("Moved", done)
     if done.count > 0 { say(trash_hint()) }
     code
 }
 
-pub fn run_undo(home: str, id: Option<str>, list: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { UserError } {
+pub fn run_undo(home: str, id: Option<str>, list: bool) -> u8 needs { Meter, std.sys.Env, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { UserError } {
     let ids = history(home)
     if list {
         if ids.is_empty() { say("Nothing to undo.\n") }
@@ -236,7 +242,8 @@ pub fn run_undo(home: str, id: Option<str>, list: bool) -> u8 needs { std.sys.Fs
     }
     let wanted = match id { .Some(x) => x.clone(), .None => ids[0].clone() }
     if !ids.contains(wanted) { fail fault("no history entry '${terminal_safe(wanted)}'. Run 'nectr undo --list'.") }
-    let done = try { undo(home, wanted)? } catch { e => { fail trash_fault(e) } }
+    let tried = while_live("Putting things back") { => try undo(home, wanted) }
+    let done = match move tried { .Ok(x) => x, .Err(e) => fail trash_fault(e) }
     forget(home)
     show_result("Restored", done)
 }
@@ -274,7 +281,7 @@ fn completions(shell: str) -> str fails { UserError } {
     cli.complete(command_spec(), kind)
 }
 
-fn dispatch(cmd: Nectr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, Look, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { UserError } {
+fn dispatch(cmd: Nectr) -> u8 needs { Meter, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks, Look, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { UserError } {
     let home = home_dir()?
     let cwd = std.sys.Env.var("PWD") ?? home.clone()
     let screen = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
@@ -287,7 +294,7 @@ fn dispatch(cmd: Nectr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
             open_app(home, .Home, home)
         }
         .Scan { json } => {
-            let found = scan(home, known_places())
+            let found = while_live("Measuring caches") { => scan(home, known_places()) }
             say(if json { scan_json(home, found) } else { render(found) })
             0
         }
@@ -304,7 +311,8 @@ fn dispatch(cmd: Nectr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
                     return 0
                 }
             }
-            let rows = try { sized_rows(real)? } catch { std.sys.IoError { kind, .. } => { fail io_fault(kind, real) } }
+            let tried = while_live("Measuring ${terminal_safe(real)}") { => try sized_rows(real) }
+            let rows = match move tried { .Ok(x) => x, .Err(e) => fail io_fault(e.kind, real) }
             say(render_rows(real, rows, top))
             remember(home, real, changed, now, rows)
             0
@@ -332,7 +340,7 @@ fn dispatch(cmd: Nectr) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Look.Mac, walk.DarwinBulkSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Look.Mac, Look.Counted, Meter.Live, walk.DarwinBulkSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         cli.run_as<Nectr>("nectr", "nectr $VERSION") { cmd =>
             try { dispatch(cmd)? } catch {
                 UserError { message } => {

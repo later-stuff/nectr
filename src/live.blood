@@ -1,0 +1,97 @@
+/// Shows that a command is working, and how far it has got.
+namespace nectr
+
+/// Counts what the scanner has read, for whoever wants to show it.
+pub shareable service Meter {
+    fn count(files: u64, bytes: u64)
+    /// Files and bytes since the last reset.
+    fn read() -> (u64, u64)
+    fn reset()
+}
+
+pub layer Meter.Live: Meter {
+    let files: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    let bytes: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    fn count(more_files: u64, more_bytes: u64) {
+        let _ = std.sync.Shared.with(files) { f => f.fetch_add(more_files, .Relaxed) }
+        let _ = std.sync.Shared.with(bytes) { b => b.fetch_add(more_bytes, .Relaxed) }
+    }
+    fn read() -> (u64, u64) {
+        (std.sync.Shared.with(files) { f => f.load(.Relaxed) }, std.sync.Shared.with(bytes) { b => b.load(.Relaxed) })
+    }
+    fn reset() {
+        std.sync.Shared.with(files) { f => f.store(0, .Relaxed) }
+        std.sync.Shared.with(bytes) { b => b.store(0, .Relaxed) }
+    }
+}
+
+/// Passes everything on to the scanner's own view of the disk, and counts what comes back.
+pub layer Look.Counted: Look needs { Look, Meter } {
+    fn entries(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { Look.entries(dir)? }
+    fn describe(path: str) -> std.sys.Stat fails { std.sys.IoError } { Look.describe(path)? }
+    fn target(path: str) -> str fails { std.sys.IoError } { Look.target(path)? }
+    fn contents(dir: str, dev: u64, mut scratch: std.bytes.Bytes) -> Contents fails { std.sys.IoError } {
+        let got = Look.contents(dir, dev, mut scratch)?
+        let bytes = got.bytes
+        for file in got.linked { bytes = bytes + file.len }
+        Meter.count(got.files + got.linked.len(), bytes)
+        got
+    }
+}
+
+/// `1234567` as `1,234,567`.
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// One picture of the live line: a sip going round, what is happening, and how far it is.
+pub fn live_line(text: str, frame: u64, files: u64, bytes: u64, seconds: u64, colour: bool) -> str {
+    let sips: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let far = if files > 0 { "  ${human(bytes)} in ${thousands(files)} files" } else { "" }
+    let time = if seconds > 0 { "  ${seconds}s" } else { "" }
+    let sip = sips[frame % sips.len()]
+    if colour { "\u{1b}[38;2;201;31;55m$sip\u{1b}[0m $text\u{1b}[2m$far$time\u{1b}[0m" } else { "$sip $text$far$time" }
+}
+
+fn show_live(text: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_err_bytes(text) }
+
+/// Whether there is a person to show progress to. It goes to standard error, so output that is
+/// piped or saved never contains it.
+fn can_show_live() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
+}
+
+/// Does `work` while a live line says what is going on. The line is gone when this returns, and
+/// never appears for anything that is done in a blink. Work that can fail hands back a `Result`.
+pub fn while_live<R: std.Portable>(text: str, work: () -> R from { work }) -> R needs { Meter, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    Meter.reset()
+    if !can_show_live() { return work() }
+    let colour = std.sys.Env.var("NO_COLOR") is .None
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let line = fork {
+            let begun = std.sys.Clock.now()
+            let frame: u64 = 0
+            while !done.load(.Acquire) {
+                std.sys.Clock.sleep(std.time.millis(80))
+                frame = frame + 1
+                if frame < 3 || done.load(.Acquire) { continue }
+                let (files, bytes) = Meter.read()
+                let seconds = (std.sys.Clock.now() - begun) / 1000000000
+                // Without wrapping, a narrow window cuts the line instead of filling up with it.
+                show_live("\r\u{1b}[?7l${live_line(text, frame, files, bytes, seconds, colour)}\u{1b}[K\u{1b}[?7h")
+            }
+            if frame >= 3 { show_live("\r\u{1b}[K") }
+        }
+        // Waits until the line is wiped, so that whatever is printed next starts clean.
+        defer std.tasks.Task.join_ok(move line)
+        defer done.store(true, .Release)
+        work()
+    }
+}
