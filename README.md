@@ -44,6 +44,7 @@ Needs Blood 0.0.21, macOS 15 or newer, Apple Silicon and the Xcode Command Line 
 
 ```sh
 pnpm install
+blood pkg fetch
 pnpm test
 pnpm build                              # bin/nectr
 pnpm smoke                              # installs the npm package in an empty folder and tries it
