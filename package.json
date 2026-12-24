@@ -9,7 +9,7 @@
     "disk-usage",
     "cli"
   ],
-  "license": "UNLICENSED",
+  "license": "MIT",
   "author": "Vivek Kornepalli",
   "repository": {
     "type": "git",

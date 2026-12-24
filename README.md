@@ -69,3 +69,7 @@ gh variable set NPM_PUBLISH --body true --repo later-stuff/nectr
 ```
 
 Nectr's history and keep list are in `~/Library/Application Support/nectr`.
+
+## License
+
+[MIT](LICENSE). The program includes parts of Blood; its licenses are in [licenses](licenses).
