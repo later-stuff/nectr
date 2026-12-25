@@ -2,6 +2,16 @@
 
 See what fills your Mac, clear caches safely, and remove apps with their files. Written in [Blood](https://github.com/anomalyco/blood).
 
+## Install
+
+```sh
+brew install later-stuff/tap/nectr
+```
+
+Needs Apple Silicon and macOS 15 or newer. `brew upgrade nectr` updates it. You can also download it from [Releases](https://github.com/later-stuff/nectr/releases).
+
+## Use
+
 ```sh
 nectr                       # the full-screen app
 ```
@@ -65,18 +75,12 @@ install -m 755 bin/nectr ~/.local/bin/nectr
 
 1. With each change, run `pnpm changeset`, pick patch, minor or major, and commit the file it writes.
 2. After the change reaches `main`, a pull request called "Release" collects the waiting changesets, sets the version and updates the changelog.
-3. Merging that pull request publishes a GitHub release, and the npm package once publishing is on.
+3. Merging that pull request publishes a GitHub release.
+4. The [Homebrew tap](https://github.com/later-stuff/homebrew-tap) looks for a new release every day, tests it and updates the formula. Run its "Update nectr" workflow to do that right away.
 
 `package.json` holds the version. `pnpm version-packages` copies it into `package.blood` and `src/main.blood`, and CI fails if they differ.
 
-To turn on npm, publish the first version by hand, let this repository publish the rest, then set the switch:
-
-```sh
-npm login
-pnpm build && npm publish
-npm trust github nectr --repo later-stuff/nectr --file release.yml --allow-publish
-gh variable set NPM_PUBLISH --body true --repo later-stuff/nectr
-```
+npm publishing is off. npm refuses the name `nectr` because it is too close to `net` and `next`, so leave the `NPM_PUBLISH` variable at `false` unless npm allows it.
 
 Nectr's history and keep list are in `~/Library/Application Support/nectr`.
 
